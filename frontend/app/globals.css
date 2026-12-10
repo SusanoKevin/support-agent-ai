@@ -1,0 +1,134 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light; /* native controls and scrollbars follow the theme */
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #f0f2f5;
+  --line: #e3e6eb;
+  --fg: #15181d;
+  --muted: #646b76;
+  --accent: #3554d1;
+  --on-accent: #ffffff;
+  --ok: #16723f; /* light ok and warn darkened to pass WCAG AA on their own tints */
+  --bad: #c9372c;
+  --on-bad: #ffffff;
+  --warn: #945700;
+  --accent-2: #7c3aed; /* gradient partner of --accent */
+  --fill-from: #3554d1; /* filled gradient under white text: both ends pass 4.5:1 */
+  --fill-to: #7c3aed;
+  --grid: rgb(21 24 29 / 0.06);
+  --glow-1: rgb(53 84 209 / 0.18);
+  --glow-2: rgb(124 58 237 / 0.14);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #090a0f;
+    --surface: #12141b;
+    --surface-2: #1b1e27;
+    --line: #262a35;
+    --fg: #e8eaee;
+    --muted: #9aa1ad;
+    --accent: #6d86ff;
+    --on-accent: #0e1014;
+    --ok: #4cc485;
+    --bad: #ff6b5e;
+    --on-bad: #0e1014;
+    --warn: #f0a742;
+    --accent-2: #b48cff;
+    --fill-from: #4f5fe0;
+    --fill-to: #6d4ae6;
+    --grid: rgb(232 234 238 / 0.05);
+    --glow-1: rgb(109 134 255 / 0.28);
+    --glow-2: rgb(180 140 255 / 0.2);
+  }
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-line: var(--line);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-on-accent: var(--on-accent);
+  --color-ok: var(--ok);
+  --color-bad: var(--bad);
+  --color-on-bad: var(--on-bad);
+  --color-warn: var(--warn);
+  --color-accent-2: var(--accent-2);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+/* Tailwind 4 dropped the hand cursor on buttons; visitors expect it on anything clickable. */
+button:not(:disabled),
+[role="button"]:not([aria-disabled="true"]) {
+  cursor: pointer;
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-geist-sans), system-ui, sans-serif;
+}
+
+/* --- look and motion (shared by every page) ------------------------------------------------------------ */
+
+.bg-grid {
+  background-image: linear-gradient(to right, var(--grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid) 1px, transparent 1px);
+  background-size: 44px 44px;
+  mask-image: radial-gradient(ellipse 80% 60% at 50% 0%, black 40%, transparent 100%);
+}
+
+.bg-glow {
+  background: radial-gradient(40rem 24rem at 15% 0%, var(--glow-1), transparent 70%),
+    radial-gradient(36rem 22rem at 85% 10%, var(--glow-2), transparent 70%);
+}
+
+.text-gradient {
+  background: linear-gradient(100deg, var(--accent) 10%, var(--accent-2) 90%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.bg-gradient-accent {
+  background: linear-gradient(135deg, var(--fill-from), var(--fill-to));
+}
+
+.glass {
+  background: color-mix(in oklab, var(--surface) 78%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.card-hover {
+  transition: transform 200ms ease, border-color 200ms ease, box-shadow 200ms ease;
+}
+.card-hover:hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in oklab, var(--accent) 55%, var(--line));
+  box-shadow: 0 12px 32px -16px var(--glow-1);
+}
+
+@keyframes fade-up {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: none; }
+}
+.animate-fade-up { animation: fade-up 600ms cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+
+@keyframes pop-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+.animate-pop-in { animation: pop-in 350ms cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-up, .animate-pop-in { animation: none; }
+  .card-hover, .card-hover:hover { transition: none; transform: none; }
+}

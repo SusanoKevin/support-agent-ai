@@ -1,0 +1,14 @@
+.env
+.env.local
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+node_modules/
+.next/
+.vercel/
+.DS_Store
+
+# Local prep notes, not project docs
+PLAN.md
+docs/ENGINEERING_LOG.md
