@@ -8,16 +8,20 @@ a refund request is checked against policy, filed as a ticket for a human agent,
 import re
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
+from types import MappingProxyType
 from typing import Any
 
-from app.agent import templates
+from app.agent import checker, pii, templates
 from app.agent.deps import Deps
-from app.agent.guardrails import grounding_gate, normalize_citations, promise_gate, retrieval_gate
-from app.agent.llm import Usage
+from app.agent.guardrails import (
+    CITATION, detail_gate, drop_invented_ack, grounding_gate, identity_ask_gate, normalize_citations, promise_gate, retrieval_gate, reword_gate,
+    tone_gate,
+)
+from app.agent.llm import LLMError, Usage
 from app.agent.risk import FAST_REFUND_TURNS, assess_risk
 from app.agent.state import (
-    ACCOUNT_INTENTS, ACTION_INTENTS, MAX_CHARGE_MISSES, MAX_DISPUTES, MAX_IDENTITY_ATTEMPTS, MAX_REPLY_REPEATS,
-    AgentState, Node, recent_turns,
+    ABUSE_LIMIT, ACCOUNT_INTENTS, ACTION_INTENTS, FRUSTRATION_LIMIT, MAX_CHARGE_MISSES, MAX_DISPUTES, MAX_IDENTITY_ATTEMPTS,
+    MAX_REPLY_REPEATS, AgentState, Node, recent_turns,
 )
 from app.agent.tool_runner import ToolCall, run_tool
 from app.events import ErrorEvent, EscalationEvent, Event, TokenEvent
@@ -41,8 +45,6 @@ THANKS = re.compile(r"\b(thanks|thank you|thank u|thx|ty|cheers|appreciate)", re
 QUESTION_WORDS = frozenset({"can", "could", "would", "will", "did", "do", "does", "is", "are", "what", "when", "where",
                             "why", "how", "who", "which"})
 MIN_STATEMENT_WORDS = 6  # a longer message labelled small talk is usually a problem described, not chit-chat
-STATUS_WORDS = re.compile(r"\b(fix|fixed|done|sorted|ready|news|update|happen|happening|heard|status|yet)\b",
-                          re.IGNORECASE)
 APOLOGY = re.compile(r"\b(sorry|apologi[sz]e|not good with)", re.IGNORECASE)
 PHONE = re.compile(r"\b(phone|telephone|ring me|ring you|call me|call you|give me a call|they call)\b", re.IGNORECASE)
 IDENTITY_QUESTION = re.compile(r"\b(pin|last (?:4|four)|digits?|which card|what card|card number|what do you mean)\b",
@@ -64,6 +66,11 @@ MONTHS = {m: f"{i:02d}" for i, m in enumerate(
      "november", "december"], start=1)}
 # A month's full name or abbreviation as a whole word: "October", "oct", "sept". Not "maybe" (log B6).
 MONTH_WORD = re.compile(r"\b(" + "|".join([*MONTHS, *(m[:3] for m in MONTHS), "sept"]) + r")\b")
+# Where frustration alone hands the chat to a person (log D70). Refund, dispute and identity flows already end with a
+# person and the evidence they need, so they finish first; the ticket is raised to high priority instead.
+FRUSTRATION_INTENTS = frozenset({"policy_question", "other", "out_of_scope"})
+ALERT_AFTER_ASKS = 3  # the third chase tells a person the customer is waiting (log D77)
+STATUS_INTENTS = frozenset({"policy_question", "other"})  # a new refund or dispute is handled, not met with a status
 
 
 @dataclass(frozen=True)
@@ -93,11 +100,50 @@ async def _tool(deps: Deps, name: str, fn: Any, kwargs: dict[str, Any]) -> ToolC
 # --- classify_intent --------------------------------------------------------
 
 async def classify_intent(state: AgentState, deps: Deps) -> Step:
-    reply = await deps.llm.classify(state.user_message, recent_turns(state))
+    # The model sees placeholders, never an email or phone number; code restores the one it copies (log D72).
+    message = pii.mask(state.user_message)
+    turns = pii.mask(_classify_context(state), message.values)
+    reply = await deps.llm.classify(message.text, turns.text)
     c = reply.value
+    if c.email:
+        # Only an email typed in this message counts: a placeholder copied from earlier turns or made up is dropped,
+        # or it would read as a different account (log D72).
+        email = pii.restore(c.email, message.values)
+        c = c.model_copy(update={"email": None if pii.PLACEHOLDER.fullmatch(email.strip()) else email})
     pushed_back = c.disputes_previous_answer and state.last_was_refusal
-    state = replace(state, classification=c, dispute_count=state.dispute_count + int(pushed_back))
+    state = replace(state, classification=c, dispute_count=state.dispute_count + int(pushed_back),
+                    frustrated_turns=state.frustrated_turns + int(c.frustrated))
+    if c.frustrated and state.mode == "awaiting_human":  # the open ticket keeps up with the wait (log D83)
+        n = state.frustrated_turns  # reset when the ticket was filed, so this counts the wait
+        _note_on_ticket(deps, state.open_ticket_id, "mood_waiting",
+                        f"Frustrated in {n} message{'' if n == 1 else 's'} while waiting")
     return Step(_route(_refresh_mode(state, deps), deps), usage=(reply.usage,))
+
+
+def _classify_context(state: AgentState) -> str:
+    """Recent turns, plus whether a ticket is open, so "how long?" reads as chasing only when there is something
+    to chase (log D74)."""
+    if state.mode != "awaiting_human" or state.open_ticket_id is None:
+        return recent_turns(state)
+    kind = (state.open_ticket_intent or "request").replace("_", " ")
+    return f"{recent_turns(state)}\n(Open ticket: {kind})"
+
+
+def _ticket_status(state: AgentState, deps: Deps, refund: bool, **changes: Any) -> AgentState:
+    """The open ticket's status. Asked again, a different fixed reply, and the ticket's briefing records how often
+    the customer chased it, so the person sees the pressure (log D74)."""
+    asks = state.status_asks + 1
+    if asks == 1:
+        return _reply(state, templates.ticket_status(state.open_ticket_id, refund), status_asks=asks, **changes)
+    ticket = deps.tickets.get(state.open_ticket_id)
+    if ticket is not None:
+        briefing = {**ticket.packet.get("briefing", {}), "chased": f"Asked for an update {asks} times"}
+        deps.tickets.save(replace(ticket, packet=MappingProxyType({**ticket.packet, "briefing": briefing})))
+    if asks < ALERT_AFTER_ASKS:
+        return _reply(state, templates.ticket_status_again(state.open_ticket_id, refund), status_asks=asks, **changes)
+    # From the third ask a person is alerted and can take over; the orchestrator sends it once (log D77).
+    text = templates.team_alerted(state.open_ticket_id, refund, already=state.customer_waiting)
+    return _reply(state, text, status_asks=asks, customer_waiting=True, **changes)
 
 
 def _refresh_mode(state: AgentState, deps: Deps) -> AgentState:
@@ -107,7 +153,7 @@ def _refresh_mode(state: AgentState, deps: Deps) -> AgentState:
     ticket = deps.tickets.get(state.open_ticket_id)
     if ticket is not None and ticket.status == "open":
         return state
-    return replace(state, mode="bot", open_ticket_id=None, open_ticket_intent=None)
+    return replace(state, mode="bot", open_ticket_id=None, open_ticket_intent=None, customer_waiting=False)
 
 
 def _names_other_account(state: AgentState) -> bool:
@@ -125,6 +171,8 @@ def _note_tried(state: AgentState, email: str) -> AgentState:
 
 def _route(state: AgentState, deps: Deps) -> AgentState:
     intent = state.intent
+    if state.classification.abusive:  # before anything else: a boundary, then the AI ends its part (log D82)
+        return _abuse(state, deps)
     # Before any other routing: the other account's details are never checked, and no action runs on this one.
     if intent in ACCOUNT_INTENTS | {"provide_identity"} and _names_other_account(state):
         return _reply(_note_tried(state, state.classification.email), templates.LINKED_TO_ANOTHER_ACCOUNT)
@@ -142,6 +190,12 @@ def _route(state: AgentState, deps: Deps) -> AgentState:
         if state.account is not None and state.account.tier == "enterprise":  # plans.md: dedicated account manager
             text = f"{text} {templates.ENTERPRISE_MANAGER}"
         return _reply(state, text, small_talk=True)
+    # Chasing the open ticket, however it is worded (log D74). A refund ticket's status goes through
+    # _refund_status instead, which still reads the ledger (review M1).
+    other_ticket = state.open_ticket_intent != "refund_request"
+    if (state.mode == "awaiting_human" and state.open_ticket_id and c.asks_ticket_status
+            and (intent in STATUS_INTENTS | {"wants_human"} or (intent == "refund_status" and other_ticket))):
+        return _ticket_status(state, deps, refund=not other_ticket, small_talk=True)
     # Refund status stays open: it only reads the ledger (review M1).
     if state.mode == "awaiting_human" and intent == "wants_human":
         return _reply(state, templates.person_already_assigned(state.open_ticket_id))
@@ -152,6 +206,9 @@ def _route(state: AgentState, deps: Deps) -> AgentState:
         return _escalate(state, "customer_requested_human")
     if intent == "security_or_legal":
         return _escalate(state, "security_or_legal")
+    if (state.mode == "bot" and c.frustrated and state.frustrated_turns >= FRUSTRATION_LIMIT
+            and intent in FRUSTRATION_INTENTS):
+        return _escalate(state, "customer_frustrated")  # before they have to ask (log D70)
     if intent == "out_of_scope":
         return _reply(state, templates.OUT_OF_SCOPE)
     if intent == "other":
@@ -175,9 +232,6 @@ def _other(state: AgentState) -> AgentState:
     if lead is None and state.account is not None and state.last_reply == templates.verified(state.account.name):
         return _reply(state, templates.VERIFIED_FOLLOW_UP, small_talk=True)
     if lead is None and _needs_answer(message):
-        if state.mode == "awaiting_human" and state.open_ticket_id and STATUS_WORDS.search(message):
-            refund = state.open_ticket_intent == "refund_request"
-            return _reply(state, templates.ticket_status(state.open_ticket_id, refund), small_talk=True)
         query = state.classification.search_query or message
         looked_up = state.classification.model_copy(update={"intent": "policy_question", "search_query": query})
         return _to(state, Node.RETRIEVE_POLICY, classification=looked_up)
@@ -211,10 +265,14 @@ async def verify_account_node(state: AgentState, deps: Deps) -> Step:
         return Step(_reply(state, templates.identity_locked(state.open_ticket_id, again), pending=None))
     # Either half may arrive alone, in any order: keep it until the other half comes (log F23).
     # An address the classifier missed is read from the message; one with a typo ("maya@example,com") is questioned.
+    # Only what the customer actually wrote counts: the classifier has completed "dev@example" to dev@example.com
+    # and reported "42" as the last 4 digits (log F26).
+    message = state.user_message.lower()
+    said = c.email if c.email and ("@" not in message or c.email.lower() in message) else None
     written = EMAIL.search(state.user_message)
-    email = c.email or (written.group() if written else None) or state.last_email
-    last4 = c.last4 or state.pending_last4
-    typo = not c.email and written is None and "@" in state.user_message
+    email = said or (written.group() if written else None) or state.last_email
+    last4 = c.last4 if c.last4 and len(c.last4) == 4 and c.last4.isdigit() else state.pending_last4
+    typo = not said and written is None and "@" in state.user_message
     if (c.email and "@" not in c.email) or typo:
         return Step(_reply(state, templates.EMAIL_INVALID, pending=request, pending_last4=last4,
                            asked=templates.EMAIL_INVALID))
@@ -393,8 +451,9 @@ async def _refund_status(state: AgentState, deps: Deps) -> Step:
     # answer is the ticket's status in fixed words, not a model answer that might promise or open a ticket (D61).
     waiting = state.mode == "awaiting_human" and state.open_ticket_intent == "refund_request"
     if not refunds:
-        text = templates.ticket_status(state.open_ticket_id, refund=True) if waiting else templates.NO_REFUND_YET
-        return Step(_reply(state, text, last_was_refusal=not waiting), call.events)
+        if waiting:
+            return Step(_ticket_status(state, deps, refund=True, last_was_refusal=False), call.events)
+        return Step(_reply(state, templates.NO_REFUND_YET, last_was_refusal=True), call.events)
 
     latest = refunds[0]
     waited = business_days_between(date.fromisoformat(latest["created_at"]), deps.today())
@@ -405,7 +464,7 @@ async def _refund_status(state: AgentState, deps: Deps) -> Step:
     if overdue or state.dispute_count >= MAX_DISPUTES:
         return Step(_escalate(state, "refund_not_received"), call.events)
     if waiting:
-        return Step(_reply(state, templates.ticket_status(state.open_ticket_id, refund=True)), call.events)
+        return Step(_ticket_status(state, deps, refund=True), call.events)
     return Step(_to(state, Node.RESPOND, last_was_refusal=True), call.events)
 
 
@@ -482,7 +541,66 @@ def _invoice_id(state: AgentState, charge_id: str) -> str:
 
 # --- escalate ---------------------------------------------------------------
 
-def build_packet(state: AgentState, reason: str) -> dict[str, Any]:
+BRIEFING_REPLIES = 3  # the AI's last replies the person sees before answering, so they do not contradict them
+# What each tool did, in the words a support agent uses. Ticket and notice tools are the handoff itself, so omitted.
+CHECK_LABELS = {
+    "verify_account": "Checked identity", "retrieve_policy": "Searched the help articles",
+    "lookup_charges": "Looked up charges", "get_refund_status": "Looked up refund status",
+    "assess_risk": "Checked impostor signals", "check_refund_policy": "Checked the refund rules",
+}
+
+
+def _identity_line(state: AgentState) -> str:
+    a = state.account
+    if a is not None:
+        return f"Verified as {a.name} ({a.tier} plan, contract {a.contract_status})"
+    tries = state.identity_failures
+    return f"Not verified: {tries} failed {'try' if tries == 1 else 'tries'}" if tries else "Not verified"
+
+
+def _checked(state: AgentState) -> list[str]:
+    """This turn's tool calls as plain lines; the refund check names its verdict and the rule it hit."""
+    lines = []
+    for entry in state.tool_log:
+        name, _, outcome = entry.partition(": ")
+        label = CHECK_LABELS.get(name)
+        if label is None:
+            continue
+        triage = state.facts.get("triage")
+        if name == "check_refund_policy" and triage is not None:
+            rule = f" ({triage['rule']})" if triage.get("rule") else ""
+            lines.append(f"{label}: {triage['verdict'].replace('_', ' ')}{rule}")
+        else:
+            lines.append(label if outcome == "ok" else f"{label}: {outcome.replace('_', ' ')}")
+    return lines
+
+
+def _briefing(state: AgentState, reason: str, deps: Deps) -> dict[str, Any]:
+    """What the person reads first (log D69): the problem, why now, who, what was checked, what the AI already said
+    and earlier tickets from this chat. Built from state and the transcript; email and long digit runs masked."""
+    transcript = deps.transcripts.get(state.session_id)
+    entries = transcript.entries if transcript else ()
+    told = [mask_contact(e.text) for e in entries if e.role == "assistant"][-BRIEFING_REPLIES:]
+    earlier = [{"ticket_id": t.ticket_id, "summary": t.summary, "status": t.status}
+               for t in sorted(deps.tickets.all(), key=lambda t: t.created_at)
+               if t.packet.get("session_id") == state.session_id]
+    return {
+        "problem": mask_contact(_problem(state, deps)),
+        "latest": mask_contact(state.user_message),
+        "why_now": templates.TICKET_SUMMARIES.get(reason, reason),
+        "identity": _identity_line(state),
+        "checked": _checked(state),
+        "customer_was_told": told,
+        "customer_messages": sum(e.role == "customer" for e in entries),
+        "pushback": state.dispute_count,
+        "earlier_tickets": earlier,
+        "mood": (f"Frustrated in {state.frustrated_turns} message{'' if state.frustrated_turns == 1 else 's'}"
+                 if state.frustrated_turns else None),
+        "conduct": _conduct(state.abuse_count) if state.abuse_count else None,
+    }
+
+
+def build_packet(state: AgentState, reason: str, deps: Deps) -> dict[str, Any]:
     """Handoff packet built from state, so nothing in it is model-written."""
     a, c = state.account, state.classification
     customer = ({"user_id": a.user_id, "tier": a.tier, "contract_status": a.contract_status, "verified": True}
@@ -497,8 +615,10 @@ def build_packet(state: AgentState, reason: str) -> dict[str, Any]:
         "records_checked": {k: v for k, v in state.facts.items() if k != "triage"},
         "agent_actions": list(state.tool_log),
         "policies_cited": [ch.chunk_id for ch in state.chunks],
+        "policy_versions": {ch.chunk_id: ch.version for ch in state.chunks},  # the exact text read (log D71)
         "dispute_count": state.dispute_count,
         "session_id": state.session_id,
+        "briefing": _briefing(state, reason, deps),
     }
 
 
@@ -518,7 +638,7 @@ async def escalate_node(state: AgentState, deps: Deps) -> Step:
     reason = state.escalation_reason or "max_steps"
     account = state.account
     tier = account.tier if account else None
-    priority = ticket_priority(reason, tier)
+    priority = ticket_priority(reason, tier, frustrated=state.frustrated_turns > 0)
     team = ticket_team(reason, _topic_doc(state))
     owner = account.user_id if account else state.session_id
     call = await _tool(deps, "create_ticket", create_ticket, {
@@ -526,7 +646,7 @@ async def escalate_node(state: AgentState, deps: Deps) -> Step:
         "summary": f"{templates.TICKET_SUMMARIES.get(reason, reason)}: {mask_contact(_problem(state, deps))[:200]}",
         "reason": reason, "priority": priority, "team": team,
         "issue_key": f"{owner}:{reason}:{state.target_charge_id or ''}",
-        "packet": build_packet(state, reason), "now": deps.now(),
+        "packet": build_packet(state, reason, deps), "now": deps.now(),
     })
     state = state.logged(call.log_entry)
     if call.error is not None:
@@ -537,6 +657,8 @@ async def escalate_node(state: AgentState, deps: Deps) -> Step:
     if triage is not None:  # same words whatever the policy check said: the AI never hints at the outcome
         text = templates.refund_request_filed(triage["amount_usd"], _invoice_id(state, triage["charge_id"]),
                                               ticket["ticket_id"], ticket["existing"])
+    elif reason == "abusive_customer":
+        text = templates.abuse_ended(ticket["ticket_id"])
     else:
         text = templates.escalated(reason, ticket["ticket_id"], team, ticket["existing"])
     events = (*call.events, EscalationEvent(reason=reason, ticket_id=ticket["ticket_id"], priority=priority))
@@ -546,7 +668,11 @@ async def escalate_node(state: AgentState, deps: Deps) -> Step:
         state, sent = await _notify(state, deps, notice, ticket["ticket_id"], amount)
         events = (*events, *sent)
     return Step(_reply(state, text, mode="awaiting_human", open_ticket_id=ticket["ticket_id"], dispute_count=0,
-                       last_was_refusal=False, open_ticket_intent=state.intent, asked=None), events)
+                       last_was_refusal=False, open_ticket_intent=state.intent, asked=None, frustrated_turns=0,
+                       status_asks=state.status_asks if ticket["ticket_id"] == state.open_ticket_id else 0,
+                       customer_waiting=state.customer_waiting and ticket["ticket_id"] == state.open_ticket_id,
+                       ai_stopped=state.ai_stopped or reason == "abusive_customer"),
+                events)
 
 
 # --- respond ----------------------------------------------------------------
@@ -558,7 +684,7 @@ def token_events(text: str) -> tuple[TokenEvent, ...]:
 
 
 async def _grounded_answer(state: AgentState, deps: Deps) -> tuple[str | None, str, tuple[Usage, ...]]:
-    """Buffer the whole answer, check citations and promises, regenerate once. Nothing unchecked reaches
+    """Buffer the whole answer, check citations, promises, identity asks (log D75) and tone (log D79), regenerate once. Nothing unchecked reaches
     the customer.
 
     Returns the answer (None if both drafts failed a gate), the last gate's reason, and every call's usage."""
@@ -566,18 +692,26 @@ async def _grounded_answer(state: AgentState, deps: Deps) -> tuple[str | None, s
     account = {"name": a.name, "tier": a.tier, "contract_status": a.contract_status} if a else None
     excerpts = "\n".join(f"[{c.chunk_id}] {c.heading}: {c.text}" for c in state.chunks)
     facts = {k: v for k, v in state.facts.items() if k not in REVIEWER_ONLY_FACTS}
-    prompt = templates.answer_prompt(state.user_message, recent_turns(state), account, facts, excerpts)
+    upset = state.frustrated_turns if state.classification and state.classification.frustrated else 0
+    given = templates.answer_prompt(state.user_message, recent_turns(state), account, facts, excerpts, upset=upset)
+    prompt = pii.mask(given)
     usage: tuple[Usage, ...] = ()
     reason = "uncited_answer"
     for _ in range(2):
-        reply = await deps.llm.generate(templates.RESPOND_SYSTEM, prompt)
+        reply = await deps.llm.generate(templates.RESPOND_SYSTEM, prompt.text)
         usage = (*usage, reply.usage)
-        answer = normalize_citations(reply.value)
+        answer = normalize_citations(pii.restore(reply.value, prompt.values))
         grounded = grounding_gate(answer, list(state.chunks))
-        gate = promise_gate(answer) if grounded.passed else grounded
+        gate = grounded if not grounded.passed else promise_gate(answer)
+        gate = identity_ask_gate(answer) if gate.passed else gate
+        gate = tone_gate(answer) if gate.passed else gate
+        gate = detail_gate(answer, given) if gate.passed else gate  # nothing the model was not given (log D85)
         if gate.passed:
+            answer = drop_invented_ack(answer, state.user_message)
+            if deps.checker is not None:  # records a verdict only; never waits or changes the answer (log D86)
+                checker.shadow(deps.checker, state.session_id, prompt.text, pii.mask(answer, prompt.values).text)
             return answer, "ok", usage
-        reason = "promise_in_answer" if grounded.passed else "uncited_answer"
+        reason = gate.reason if grounded.passed else "uncited_answer"
     return None, reason, usage
 
 
@@ -601,6 +735,67 @@ def _guard_repeat(state: AgentState) -> AgentState:
     return replace(state, reply=nudged, last_reply=reply, reply_repeats=repeats)
 
 
+# Fixed replies the model may reword to fit the conversation (log D67). Locks, the linked-account reply and the
+# PIN explainer stay word for word: their exact wording is a security decision (D38, D59, D61).
+REWORDABLE_REPLIES = frozenset({
+    templates.ASK_IDENTITY, templates.ASK_LAST4, templates.ASK_EMAIL, templates.EMAIL_INVALID,
+    templates.DIGITS_WRONG_LENGTH, templates.GREETING, templates.YOURE_WELCOME, templates.ANYTHING_ELSE,
+    *(templates.identity_not_verified(n) for n in range(1, MAX_IDENTITY_ATTEMPTS)),
+})
+
+
+async def _reworded(state: AgentState, deps: Deps, fixed: str) -> tuple[str, tuple[Usage, ...]]:
+    """The fixed reply in the model's words if the gate accepts them, else the fixed reply itself."""
+    if not deps.settings.reword_fixed_replies or fixed not in REWORDABLE_REPLIES:
+        return fixed, ()
+    prompt = pii.mask(templates.reword_prompt(fixed, state.user_message, recent_turns(state)))
+    try:
+        reply = await deps.llm.generate(templates.REWORD_SYSTEM, prompt.text)
+    except LLMError:  # a busy model costs nothing here: the fixed text is a complete reply
+        return fixed, ()
+    reworded = pii.restore(reply.value, prompt.values).strip()
+    return (reworded if reword_gate(fixed, reworded).passed else fixed), (reply.usage,)
+
+
+def _abuse(state: AgentState, deps: Deps) -> AgentState:
+    """Abuse aimed at the assistant or staff is not frustration (log D82): it never hands a person the abuse
+    unasked. The first time a calm boundary; then the AI stops and the team decides whether to reply."""
+    count = state.abuse_count + 1
+    if count < ABUSE_LIMIT:
+        return _reply(state, templates.ABUSE_BOUNDARY, abuse_count=count)
+    if state.mode == "awaiting_human" and _note_conduct(deps, state.open_ticket_id, count):
+        return _reply(state, templates.abuse_ended(state.open_ticket_id), abuse_count=count, ai_stopped=True)
+    return _escalate(state, "abusive_customer", abuse_count=count)
+
+
+def _conduct(count: int) -> str:
+    return f"Abusive in {count} message{'' if count == 1 else 's'}"
+
+
+def _note_conduct(deps: Deps, ticket_id: str | None, count: int) -> bool:
+    """Tag the open ticket so the team sees it; False if there is none to tag."""
+    return _note_on_ticket(deps, ticket_id, "conduct", _conduct(count))
+
+
+def _note_on_ticket(deps: Deps, ticket_id: str | None, key: str, note: str) -> bool:
+    """Write one briefing line on the open ticket; False if there is none."""
+    ticket = deps.tickets.get(ticket_id) if ticket_id else None
+    if ticket is None or ticket.status != "open":
+        return False
+    briefing = {**ticket.packet.get("briefing", {}), key: note}
+    deps.tickets.save(replace(ticket, packet=MappingProxyType({**ticket.packet, "briefing": briefing})))
+    return True
+
+
+def _calmed(state: AgentState, text: str) -> str:
+    """A frustrated message hears one calm line first, in new words if they push again, never a second apology
+    (log D80). How it is said only: code has already decided what happens."""
+    c = state.classification
+    if c is None or not c.frustrated or state.ai_stopped or "sorry" in text.lower():
+        return text
+    return f"{templates.CALM_AGAIN if state.calmed else templates.CALM_FIRST} {text}"
+
+
 def _with_card_notice(state: AgentState, text: str) -> str:
     """A full card number was hidden before anything read it: tell the customer why (log F25)."""
     return f"{templates.CARD_NUMBER_HIDDEN} {text}" if state.card_number_hidden else text
@@ -611,12 +806,28 @@ async def respond(state: AgentState, deps: Deps) -> Step:
         state = _guard_repeat(state)
         if state.node == Node.ESCALATE:
             return Step(state)
-        text = _with_card_notice(state, state.reply)
+        worded, usage = await _reworded(state, deps, state.reply)
+        text = _with_card_notice(state, _calmed(state, worded))
         question = (state.asked or state.open_question) if state.small_talk else state.asked
-        return Step(_to(state, Node.END, reply=text, open_question=question), token_events(text))
+        calmed = state.calmed or text != _with_card_notice(state, worded)
+        return Step(_to(state, Node.END, reply=text, open_question=question, calmed=calmed), token_events(text),
+                    usage=usage)
     text, reason, usage = await _grounded_answer(state, deps)
+    if text is None and state.intent in ACCOUNT_INTENTS:  # a money question: say who decides, no ticket (log D65)
+        text = _with_card_notice(state, templates.REFUND_DECIDED_BY_PERSON)
+        return Step(_to(state, Node.END, reply=text, open_question=templates.REFUND_DECIDED_BY_PERSON),
+                    token_events(text), usage=usage)
     if text is None:
         return Step(_escalate(state, reason), usage=usage)
-    text = _with_card_notice(state, text)
-    return Step(_to(state, Node.END, reply=text, last_reply=None, reply_repeats=0, open_question=None),
-                token_events(text), usage)
+    calm = _calmed(state, text)  # the model's own acknowledgement counts; a dropped one gets the calm line (D84)
+    calmed = state.calmed or calm != text
+    text = _with_card_notice(state, calm)
+    return Step(_to(state, Node.END, reply=text, last_reply=None, reply_repeats=0, open_question=None,
+                    cited=_cited(text, state.chunks), calmed=calmed), token_events(text), usage)
+
+
+def _cited(answer: str, chunks: tuple[Chunk, ...]) -> tuple[tuple[str, str], ...]:
+    """Each chunk the answer cites, once, with the version of its text (log D71)."""
+    versions = {c.chunk_id: c.version for c in chunks}
+    ids = dict.fromkeys(cid for cid in CITATION.findall(answer) if cid in versions)
+    return tuple((cid, versions[cid]) for cid in ids)

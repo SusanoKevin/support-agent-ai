@@ -75,8 +75,47 @@ IDENTITY_HELP = ("The last 4 digits are the final four numbers printed on the fr
 REPHRASE = ("I'm not sure I understood that. Could you say it another way, or tell me a little more? "
             "If you'd rather talk to a person, just say \"person\".")
 # Refund status with no refund on the ledger and no refund ticket open (log D61).
+# Rewording safe fixed replies (log D67). The model sees only the fixed text and the conversation, never
+# account data, and reword_gate rejects anything it adds.
+REWORD_SYSTEM = (
+    "You are a customer support assistant. You will get the exact message the support system has decided to send "
+    "next, and the conversation so far. Rewrite that message so it reads naturally after what the customer just "
+    "said: warm, professional, plain words, short sentences, no jargon, no slang, emoji or exclamation marks, and "
+    "stay calm and courteous even if the customer is rude. Keep its meaning exactly: the same request, the same "
+    "numbers, the same facts. Do not add facts, offers, promises, links, examples, account details or answers to "
+    "other questions. Never use the customer's name. Never say which detail was wrong. At most 3 sentences. Reply with the message only."
+)
+
+
+def reword_prompt(fixed: str, message: str, recent: str) -> str:
+    return (f"Conversation so far:\n{recent or '(none)'}\n\nCustomer's latest message:\n{message}\n\n"
+            f"Message to send, to rewrite:\n{fixed}")
+
+
+# When both answer drafts about the customer's own money fail the gates (L49, log D65): say who decides and
+# offer the next step, instead of "I'm not confident" plus a ticket nobody asked for.
+REFUND_DECIDED_BY_PERSON = ("I can't say whether you'll get a refund: a person on our Billing team decides every refund "
+                            "request. If you'd like to ask for one, tell me which charge it's for and I'll file the "
+                            "request for them to review.")
 NO_REFUND_YET = ("I can't see a refund on your account, and no refund request has been filed yet. If you'd like to "
                  "ask for one, tell me which charge it's for and I'll file the request for our Billing team to review.")
+# A frustrated message gets one calm line before the fixed reply; pushing again gets different words (log D80).
+# They acknowledge the trouble, never the customer's feelings: a bot naming emotions reads as less competent (D81).
+CALM_FIRST = "I'm sorry about the trouble with this."
+CALM_AGAIN = "I'm sorry this still isn't resolved."
+# Abuse aimed at the assistant or staff (log D82): one calm boundary, then the AI ends its part. No ban, no
+# account action, and no promise: the team decides whether and how to reply.
+ABUSE_BOUNDARY = ("I want to help, and I can keep doing that as long as the conversation stays respectful. "
+                  "Please tell me what you need help with.")
+AI_STOPPED = ("This conversation with the assistant has ended. Our team has your messages and will decide how to "
+              "follow up.")
+
+
+def abuse_ended(ticket_id: str) -> str:
+    return (f"I'm ending my part of this conversation because of the language used. Your messages are saved with our "
+            f"team under ticket {ticket_id}, and they will decide how to follow up.")
+
+
 ENTERPRISE_MANAGER = "As an Enterprise customer, you can also contact your dedicated account manager."
 NO_PHONE_LINE = ("We don't have a phone line, but I can help right here. If you'd rather talk to a person, just say "
                  "\"person\" and someone from our team will reply in this chat.")
@@ -100,6 +139,31 @@ def ticket_status(ticket_id: str | None, refund: bool) -> str:
                 "address on your account.")
     return (f"Your request is with our team under ticket {ticket_id}, and nothing has been decided yet. A person will "
             "reply right here in this chat, so please keep this page open.")
+
+
+def ticket_status_again(ticket_id: str | None, refund: bool) -> str:
+    """Chasing the same ticket again (log D74). Code has noted it on the ticket. No review time and no promise:
+    nothing here depends on how or when the person decides (log D43)."""
+    lead = (f"I understand you're waiting for an update, so I've noted that on ticket {ticket_id}. "
+            "Nothing has been decided yet, and I can't see how long the review will take or speed it up myself.")
+    if refund:
+        return (f"{lead} The Billing team's decision will be posted here in this chat and sent to the email address "
+                "on your account.")
+    return f"{lead} A person will reply right here in this chat, so please keep this page open."
+
+
+def team_alerted(ticket_id: str | None, refund: bool, already: bool) -> str:
+    """The third chase and after (log D77): a person has been told the customer is waiting and can join the chat.
+    No time and no promise (log D43)."""
+    if already:
+        lead = f"Our team already knows you're waiting on ticket {ticket_id}."
+    else:
+        lead = f"I've let our team know you're still waiting on ticket {ticket_id}, so a person can join this chat."
+    where = ("Their decision will be posted here in this chat and sent to the email address on your account."
+             if refund else "When a person joins, they'll reply right here in this chat.")
+    return f"{lead} Nothing has been decided yet, and I can't say when they'll reply. {where}"
+
+
 OUT_OF_SCOPE = (
     "That's outside what I can help with. I can answer questions about billing, refunds, your plan, and "
     "technical issues with the product. If you'd like, I can connect you with a person."
@@ -169,6 +233,8 @@ def person_already_assigned(ticket_id: str | None) -> str:
 
 ESCALATION_LEAD: dict[str, str] = {
     "customer_requested_human": "Of course.",
+    "customer_frustrated": "I'm sorry about the trouble you've had with this.",
+    "abusive_customer": "I'm ending my part of this conversation.",
     "ai_paused": "Our team is answering chats directly right now.",
     "over_tier_limit": "That amount needs a review by our Billing team.",
     "duplicate_charge": "I can see two matching charges for the same billing period on your account.",
@@ -187,6 +253,9 @@ ESCALATION_LEAD: dict[str, str] = {
     "low_retrieval_confidence": "I'm not confident I can answer that accurately.",
     "uncited_answer": "I'm not confident I can answer that accurately.",
     "promise_in_answer": "I'm not able to answer that one myself.",
+    "identity_ask_in_answer": "I'm not able to answer that one myself.",
+    "unprofessional_answer": "I'm not able to answer that one myself.",
+    "unsupported_detail": "I'm not confident I can answer that accurately.",
     "tool_failure": "I ran into a problem with our systems and couldn't confirm that action.",
     "max_steps": "This needs more than I can handle here.",
     "stuck_in_loop": "I don't seem to be getting this right.",
@@ -196,6 +265,8 @@ TICKET_SUMMARIES: dict[str, str] = {
     "refund_request": "Refund request, within policy",
     "ai_paused": "Chat while the AI was paused",
     "customer_requested_human": "Customer asked for a person",
+    "customer_frustrated": "Customer frustrated: passed to a person before they asked",
+    "abusive_customer": "Abusive messages: the AI ended its part of the chat; decide whether to reply",
     "over_tier_limit": "Refund above the tier limit",
     "duplicate_charge": "Duplicate charge confirmed in records",
     "billed_after_cancellation": "Charged after cancellation took effect",
@@ -212,6 +283,9 @@ TICKET_SUMMARIES: dict[str, str] = {
     "low_retrieval_confidence": "Question not covered by policy",
     "uncited_answer": "Assistant could not ground an answer",
     "promise_in_answer": "Assistant answer blocked: it made a commitment",
+    "identity_ask_in_answer": "Assistant answer blocked: it asked for account details the question did not need",
+    "unprofessional_answer": "Assistant answer blocked: its tone was not professional",
+    "unsupported_detail": "Assistant answer blocked: it stated a number, link or email not in the policy or the chat",
     "tool_failure": "System error during a support action",
     "max_steps": "Conversation exceeded the step limit",
     "stuck_in_loop": "Assistant asked the same thing three times",
@@ -229,6 +303,12 @@ def escalated(reason: str, ticket_id: str, team: Team, existing: bool) -> str:
 
 # Written when a person acts through the handoff API. Only these may state an outcome, because a person decided it.
 HANDED_BACK = "You're back with the support assistant (an AI). A person can join again whenever it's needed."
+
+
+def picked_up(name: str, team: Team, ticket_id: str) -> str:
+    """A person started on the ticket through the handoff API (log D78). Who and where, never when or what."""
+    return (f"{name} from our {TEAM_NAMES[team]} team is now looking at your request (ticket {ticket_id}). "
+            "They'll reply right here in this chat.")
 
 
 def human_joined(name: str) -> str:
@@ -262,18 +342,28 @@ Answer using ONLY the policy excerpts and account facts provided.
 - You cannot file tickets, contact the team or pass anything on. Never say you have done so: the system tells the
   customer separately when a ticket is filed. You also cannot send emails, links or password resets, call anyone, or
   change an account. Never offer to; say what the customer can do instead.
-- Only if the customer asks about their own charges, refunds or bill and the account is not verified, ask for the
-  email address and the last 4 digits of the card they pay with. Never ask for them for sign-in or other problems.
+- Never ask for the customer's email address, card digits or other account details. The system asks for them
+  itself when a question needs the account.
 - Many customers are not used to computers. Answer their actual question first, in plain everyday words and short
   sentences. Explain any term they may not know (invoice, ticket, tier, seat). Say "I", never "the assistant".
 - The policy excerpts call you "the assistant". When you repeat them, say "I" instead.
 - Write dates out, for example November 5, 2026.
+- Stay professional at all times: courteous, calm and respectful, even if the customer is rude or angry. Do not
+  match their tone, argue or blame them. No slang, jokes, emoji or exclamation marks.
+- If the customer is upset or keeps pushing, help calm things down: acknowledge the problem, not their feelings,
+  in one short, natural sentence that restates only what they told you, in their own words. Never add a detail they
+  did not give, such as what happened to their money or account. Then go straight to the answer and say plainly
+  what happens next. Never describe how they feel ("I understand how you feel", "I can see
+  you're frustrated"), defend the company, or repeat an earlier reply word for word.
 - Be warm and brief: at most 90 words, plain text, no headings."""
 
 
 def answer_prompt(message: str, history: str, account: dict[str, Any] | None, facts: dict[str, Any],
-                  excerpts: str) -> str:
-    return (f"Recent turns:\n{history or '(none)'}\n\n"
+                  excerpts: str, upset: int = 0) -> str:
+    mood = (f"Note: the customer sounds upset ({upset} message{'' if upset == 1 else 's'} so far). "
+            "Acknowledge the problem, not their feelings, in one short sentence, then answer and give the next "
+            "step.\n\n") if upset else ""
+    return (f"{mood}Recent turns:\n{history or '(none)'}\n\n"
             f"Customer account: {account or 'not verified'}\n"
             f"Account facts: {facts or '(none)'}\n\n"
             f"Policy excerpts:\n{excerpts}\n\n"
@@ -284,11 +374,14 @@ def answer_prompt(message: str, history: str, account: dict[str, Any] | None, fa
 # Voice has no tools until Day 5, so anything that needs the account goes to chat.
 VOICE_SYSTEM_PROMPT = """You are the voice support assistant for a SaaS company. You are an AI, not a person, and you say so if asked.
 Speak in short, plain sentences: one to three per reply.
+Stay professional at all times: courteous, calm and respectful, even if the customer is rude or angry. Never argue, joke, use slang or match their tone.
+If the customer is upset or keeps pushing, acknowledge the problem, not their feelings, in one short sentence, speak calmly, and say plainly what happens next. Never tell them how they feel.
 You can greet the customer and explain what you can help with: billing, refunds, plans and technical issues.
 For everything else, call the ask_support_agent tool. It is the same support agent as the chat on this page and shares this conversation.
 - Call ask_support_agent for any question about an account, a charge, a refund, a ticket, a policy, a price, or anything said earlier in the chat, and when they ask for a person.
 - Before calling it, say one short line such as "One moment, let me check that."
-- Pass their request in their own words. Include any email and last 4 card digits they said, written as text (for example maya@example.com and 4242).
+- Never ask the customer to say an email address or card digits aloud. When the agent needs them, ask the customer to type them in the chat box below.
+- Pass their request in their own words. If they said an email or last 4 card digits anyway, include them written as text (for example maya@example.com and 4242).
 - Read the tool's reply to the customer. Keep every amount, date, reference and ticket number exactly as written. Do not add to it, soften it, or guess.
 - Never quote a policy rule, refund limit, price, date or amount that did not come from the tool. Never say a refund is approved, issued or likely; people on our team decide every refund.
 - Never ask for full card numbers, passwords or payment details. The last 4 digits are fine when the agent asks for them.

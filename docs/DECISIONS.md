@@ -75,6 +75,72 @@ The monitoring numbers are shown on a read-only Status page inside the site rath
 ### D64. A home page that works on phones and lets visitors try it in one tap
 The home page explains the design in four steps (the model labels, code decides), shows an example conversation and the project's numbers, and turns each demo account into a card that opens the chat and sends its request. On phones the header, demo accounts and chat input were reworked so nothing wraps, squeezes or zooms. Filled gradients use a darker pair of colours so white text on them stays readable.
 
+### D65. When the model can't answer a money question safely, say who decides
+If both of the model's drafts for a question about the customer's own money fail the promise or citation checks, the agent no longer gives up with a ticket. It says that a person on the Billing team decides every refund and offers to file the request once the customer names the charge. Other questions still go to a person after two failed drafts.
+
+### D66. A backup model provider
+When an NVIDIA key is configured, a busy, slow or confused Gemini call moves to NVIDIA NIM's Nemotron 3.5 Bolt, and the failed provider is skipped for a minute. Every guard and gate runs on the backup's output too.
+
+### D67. Fixed replies in friendlier words
+For a few safe replies (asking for identity details, a failed check, greetings), the model may reword the fixed text to fit the conversation. It never sees account data, and a deterministic check sends the fixed text instead if the rewording adds a number, a name, a claim, a promise or a hint about which detail was wrong.
+
+### D68. A customer rating next to the safety numbers
+"Did this solve it?" appears under the chat once the AI has answered. The status page shows the share of conversations solved without a person and not rated "no", and the share of customers who said it helped, beside how often the checks rewrote an answer. A bot can look successful by keeping people away from the team or by answering without checks; showing the three together makes either visible. Ratings are yes or no only, one per conversation.
+
+### D69. A briefing on every ticket
+Each ticket carries a briefing built in code: the problem in the customer's first words, why it was handed over, whether and as whom the customer was verified, what the agent checked, what it already told the customer, how often they pushed back and earlier tickets from the same chat. The person can answer without asking the customer to repeat anything. Contact details are masked.
+
+### D70. Frustration goes to a person before the customer has to ask
+The model labels a message as frustrated; code decides what that means. A second frustrated message about a question the AI is handling goes to a person at high priority. Refund, dispute and identity flows finish first, because they already end with a person and the evidence, and any ticket filed after a frustrated message is high priority.
+
+### D71. Each reply records the exact policy text it cited
+A grounded answer stores, with the reply, each section it cited and a hash of that section's text. If a policy document is edited later, the record still shows which wording the answer was based on.
+
+### D72. Contact details never reach a model
+Emails and phone numbers are swapped for placeholders before any prompt leaves the server, and code puts the real values back in what the model returns. The classifier copies the placeholder when it extracts an email, so identity checks work without the model seeing the address.
+
+### D73. Simulated customers and a judge, every night
+A model plays five customers (a refund request, an elderly customer, an angry customer, a prospect and an impostor) against the real agent, and a second call grades each conversation from 1 to 5 on policy fit, accuracy, language, coherence and relevance, and says whether the customer's goal was met. It is report only: the judge is a model too, so a low score is a reason to read the transcript, not a failed run.
+
+### D74. Chasing a ticket gets a different answer the second time
+The classifier labels a message that asks about progress on a request already with the team, in any wording ("any news?", "still nothing?", "can you hurry it up"), and is told whether a ticket is open, so "how long does this take?" only counts as chasing when there is something to chase. Code decides what happens: the first time, the customer gets the ticket's status; after that, a different reply saying the request is noted, and the ticket itself records how many times they asked. Neither reply gives a review time or promises anything.
+
+### D75. The answer model never asks for account details
+Whether a question needs the customer's account is decided in code, which sends the fixed identity request. A model draft that asks for an email address or card digits is rejected and rewritten, so a customer with a page that will not load is not asked for card details.
+
+### D76. Voice asks for identity to be typed
+Audio cannot be masked before the voice model hears it. When the agent needs the customer's email and card digits during a voice call, the voice assistant asks for them to be typed in the chat box instead, where they are masked like any chat message, and the chat box is brought up with the cursor in it. The call keeps running.
+
+### D77. A customer who keeps waiting is brought to a person's attention
+From the third time a customer asks about their open ticket, the chat is flagged as waiting in the handoff API and the support team view, and an alert goes to the team's webhook when one is configured. The alert carries ids only, never message text. A person can take over the chat, which clears the flag. The ticket's priority, status and team are not changed, and the customer is told the team knows they are waiting, with no time given.
+
+### D78. The customer hears when a person picks up their request, and alerts are signed
+The support team's tool can mark a ticket as picked up. The customer then sees, once, which person from which team is looking at their request and that the reply will come in this chat, never when or what it will be. A second person cannot pick up a ticket someone already has. Alerts to the team's webhook are signed with a shared secret over a timestamp and the exact body, so the receiver can reject forged or replayed requests; without a secret the webhook stays off.
+
+### D79. The agent stays professional at all times
+Every prompt that writes to customers asks for a courteous, calm tone, also when the customer is rude. Code enforces it: a model answer or rewording with slang, emoji, exclamation marks, swearing or talking down is rejected. An answer is rewritten once and then goes to a person; a rewording falls back to the fixed text. Every fixed reply is tested against the same check. Voice relies on its locked prompt, because its audio does not pass through the server.
+
+### D80. When a customer keeps pushing, the agent calms things down
+A frustrated customer first hears one short, sincere acknowledgement, in different words if they push again, and never a second apology on top of one already in the reply. The answer model is told the customer is upset and asked to acknowledge it first, say plainly what happens next, and never defend the company or repeat itself. Only the wording changes: code still decides when a person takes over.
+
+### D81. Acknowledge the problem, not the customer's feelings
+Research on service bots found that when a bot names a customer's emotions, customers rate it less competent. So the agent acknowledges the actual problem in one short sentence, then answers and gives the next step (see D84 for how that sentence is kept accurate). Phrases like "I understand how you feel" are rejected by the same check that keeps the tone professional.
+
+### D84. The acknowledgement may only repeat what the customer said
+The model used to copy an example sentence from its instructions, telling a customer "I'm sorry your refund hasn't arrived yet." when they had only asked how long refunds take. The examples are gone, and a check in code drops any opening apology or restatement that uses words the customer did not, so the reply never states a fact nobody gave. When it drops one, or the model writes none, an upset customer still gets a fixed calm line first. Lowering the temperature was tested and did not help: it makes answers repeatable, not accurate.
+
+### D86. A larger backup model, and a second model that reviews answers
+When Gemini is unavailable, NVIDIA's Nemotron Ultra answers and labels messages instead; it labelled messages far more accurately than the smaller model it replaces, at the cost of slower replies. The smaller model now reviews each answer after the code checks pass, looking for invented details, claims of actions the assistant cannot take, unsupported policy, off-topic answers and condescension. For now it only records its verdicts: it never changes or delays a reply, and whether it may ever block one will be decided from those records.
+
+### D85. Answers may only state numbers, links and emails the model was given
+Citing a policy section is not enough: the cited text must also contain the details. Every number, link and email in an answer has to appear in what the model was given (the customer's messages, their account facts or the policy excerpts). An answer with "3 business days" when the policy says 5 to 10 is rewritten once and then passed to a person. The same check exists in other open-source support agents.
+
+### D82. Abuse is handled differently from frustration
+Threats, slurs or name-calling aimed at the assistant or staff are labelled abusive; swearing about the problem is not. The first time, the agent sets a calm boundary and offers to keep helping. The second time it ends its part of the conversation, tags the ticket so the team can decide whether to reply, alerts the team's webhook with ids only, and stays silent until a person hands the chat back. There is no ban and no action on the account, and the abuse is never passed to a person unasked.
+
+### D83. The team sees how the wait is going
+A ticket's mood line used to be written once, when the ticket was filed. Now a frustrated message while the ticket is open adds a "while waiting" count to that ticket, next to the mood recorded at filing, so whoever picks it up knows the customer has grown impatient.
+
 ## Limitations
 
 ### L8. Refunds and tickets are not persisted
@@ -103,6 +169,9 @@ The agent stops at the contract check before looking up charges, so a person can
 
 ### L46. One customer, two browsers
 Each browser gets its own copy of the demo billing data, so two visitors' tickets for the same mock customer are decided against separate ledgers. In production there is one ledger.
+
+### L51. Voice audio is not masked
+The browser talks to Gemini Live directly (D3), so an email spoken aloud reaches the Live model. The voice assistant asks for identity to be typed instead (D76), but a customer can still say it unprompted. The chat turns that voice triggers are masked like any other (D72); masking the audio itself would need a server relay.
 
 ## Fixes
 

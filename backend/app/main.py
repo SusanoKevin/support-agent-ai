@@ -19,9 +19,12 @@ from sse_starlette.sse import EventSourceResponse
 
 from app.agent import console
 from app.agent.deps import Deps
-from app.agent.llm import GeminiLLM
-from app.agent.metrics import REPORT_DAYS, PgMetrics, StatusReport, build_report
+from app.agent.chain import ChainLLM, NimLLM
+from app.agent.checker import NimChecker
+from app.agent.llm import LLM, GeminiLLM
+from app.agent.metrics import REPORT_DAYS, Feedback, PgMetrics, StatusReport, build_report
 from app.agent.orchestrator import run_turn
+from app.agent.alerts import build_alerts
 from app.agent.sessions import InMemorySessionStore
 from app.config import Settings, get_settings
 from app.db import apply_schema, make_pool
@@ -69,6 +72,11 @@ class DecisionRequest(BaseModel):
     internal_note: str = Field(default="", max_length=1000)
 
 
+class FeedbackRequest(BaseModel):
+    resolved: bool  # "Did this solve it?" yes or no (log D68)
+    workspace_id: SessionId | None = None
+
+
 class SettingsRequest(BaseModel):
     ai_paused: bool
 
@@ -85,6 +93,7 @@ HOUR_S = 60 * 60
 UPDATES_PER_MINUTE = 90  # the widget polls every 2 s while a person is involved (30 a minute)
 STATUS_PER_MINUTE = 30  # the status page refreshes once a minute; this leaves room for reloads
 STATUS_CACHE_S = 30  # one database read per 30 s however many people have the page open
+FEEDBACK_PER_MINUTE = 10  # a person changing their mind a few times, not a script
 
 
 def client_ip(request: Request, trusted_header: str) -> str:
@@ -110,6 +119,30 @@ def _voice_issuer(settings: Settings) -> VoiceTokenIssuer | None:
                                   settings.voice_token_ttl_min, settings.voice_new_session_window_s)
 
 
+# With a fast backup there is no point letting Gemini hang for the full limit (log D66, L50).
+PRIMARY_TIMEOUT_WITH_BACKUP_S = 10.0
+
+
+def build_llm(settings: Settings) -> LLM:
+    """Gemini alone, or Gemini then NVIDIA NIM when an NVIDIA key is set (log D66)."""
+    has_backup = bool(settings.nvidia_api_key)
+    timeout_s = min(settings.llm_timeout_s, PRIMARY_TIMEOUT_WITH_BACKUP_S) if has_backup else settings.llm_timeout_s
+    gemini = GeminiLLM(settings.gemini_api_key, settings.gemini_classify_model, settings.gemini_answer_model,
+                       timeout_s, answer_thinking_level=settings.gemini_answer_thinking_level,
+                       fallback_model=settings.gemini_fallback_model)
+    if not has_backup:
+        return gemini
+    nim = NimLLM(settings.nvidia_api_key, settings.nim_model, settings.llm_timeout_s)
+    return ChainLLM([gemini, nim], settings.backup_cooldown_s)
+
+
+def build_checker(settings: Settings) -> NimChecker | None:
+    """Bolt reviews answers in shadow mode when an NVIDIA key and a checker model are set (log D86)."""
+    if not settings.nvidia_api_key or not settings.nim_checker_model:
+        return None
+    return NimChecker(NimLLM(settings.nvidia_api_key, settings.nim_checker_model, settings.llm_timeout_s))
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Schema first on one plain connection, then the pool (see the Supabase notes in db.py)."""
@@ -120,10 +153,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     records = shift_dates(load_billing(), (date.today() - DEMO_ANCHOR).days)  # see billing.DEMO_ANCHOR
     embedder = GeminiEmbedder(settings.gemini_api_key, settings.gemini_embed_model, settings.embed_dim)
     app.state.deps = Deps(
-        llm=GeminiLLM(settings.gemini_api_key, settings.gemini_classify_model,
-                      settings.gemini_answer_model, settings.llm_timeout_s,
-                      answer_thinking_level=settings.gemini_answer_thinking_level,
-                      fallback_model=settings.gemini_fallback_model),
+        llm=build_llm(settings),
+        checker=build_checker(settings),
         retriever=PgVectorRetriever(pool, embedder),
         records=records,
         ledger=InMemoryRefundLedger(records.refunds),
@@ -133,6 +164,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         voice=_voice_issuer(settings),
         workspaces=DemoWorkspaces(records.refunds),
         metrics=PgMetrics(pool),
+        alerts=build_alerts(settings),
     )
     try:
         yield
@@ -254,6 +286,27 @@ def create_app(deps: Deps | None = None, settings: Settings | None = None) -> Fa
             raise HTTPException(404, {"message": "No such help article."})
         return article.as_dict()
 
+    feedback_per_ip = SlidingWindowLimiter(FEEDBACK_PER_MINUTE, MINUTE_S)
+
+    @app.post("/api/sessions/{session_id}/feedback")
+    async def feedback(session_id: Annotated[str, Path(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")],
+                       req: FeedbackRequest, request: Request, deps: Deps = Depends(get_deps)) -> dict[str, bool]:
+        """"Did this solve it?" (log D68). Only a conversation that happened can be rated; the latest answer counts."""
+        wait = feedback_per_ip.hit(client_ip(request, settings.client_ip_header))
+        if wait is not None:
+            raise _too_many(wait, "ratings")
+        if deps.transcripts.get(session_id) is None:
+            raise HTTPException(404, {"message": "No conversation to rate.", "retryable": False})
+        rating = Feedback(at=deps.now(), workspace_id=req.workspace_id or session_id, session_id=session_id,
+                          resolved=req.resolved)
+        try:
+            await deps.metrics.record_feedback(rating)
+        except Exception:
+            logger.exception("Could not record feedback for session %s", session_id)
+            raise HTTPException(503, {"message": "We couldn't save that. Please try again.",
+                                      "retryable": True}) from None
+        return {"saved": True}
+
     status_per_ip = SlidingWindowLimiter(STATUS_PER_MINUTE, MINUTE_S)
     status_cache: dict[str, tuple[float, StatusReport]] = {}
 
@@ -267,8 +320,10 @@ def create_app(deps: Deps | None = None, settings: Settings | None = None) -> Fa
         if cached is None or time.monotonic() - cached[0] > STATUS_CACHE_S:
             now = deps.now()
             try:
-                rows = await deps.metrics.recent(now - timedelta(days=REPORT_DAYS))
-                report = build_report(rows, await deps.metrics.latest_check(), now)
+                since = now - timedelta(days=REPORT_DAYS)
+                rows = await deps.metrics.recent(since)
+                report = build_report(rows, await deps.metrics.latest_check(), now,
+                                      await deps.metrics.recent_feedback(since))
             except Exception:
                 logger.exception("Status report failed")
                 raise HTTPException(503, {"message": "Status is unavailable right now.", "retryable": True}) from None
@@ -337,6 +392,12 @@ def _register_console(app: FastAPI, lock_for: Callable[[str], asyncio.Lock]) -> 
                                                req.note, req.internal_note))
         logger.info("Ticket %s: %s by %s", ticket_id, req.decision, call.actor.name)
         return data
+
+    @app.post("/api/agent/tickets/{ticket_id}/pick-up")
+    async def agent_pick_up(ticket_id: TicketId, call: Handoff) -> dict[str, Any]:
+        ticket = _run(lambda: console.locate(call.deps, ticket_id))
+        async with lock_for(ticket.packet.get("session_id") or ticket_id):
+            return _run(lambda: console.pick_up(call.deps, call.actor, ticket_id))
 
     @app.get("/api/agent/conversations")
     async def agent_conversations(call: Handoff) -> dict[str, Any]:

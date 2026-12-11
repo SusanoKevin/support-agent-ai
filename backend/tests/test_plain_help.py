@@ -74,9 +74,9 @@ async def test_a_question_labelled_small_talk_is_looked_up():
 
 
 async def test_did_you_fix_it_with_a_ticket_open_gives_the_ticket_status():
-    deps = make_deps(C("refund_request", amount_usd=30, **MAYA), C("other"))
+    deps = make_deps(C("refund_request", amount_usd=30, **MAYA), C("other", asks_ticket_status=True))
     ticket_id = escalation(await turn(deps)).ticket_id
-    reply = text(await turn(deps, message="did you fix it?"))
+    reply = text(await turn(deps, message="did you fix it?"))  # labelled by the classifier since D74
     assert reply == templates.ticket_status(ticket_id, refund=True)
 
 
@@ -232,4 +232,4 @@ def test_offers_to_do_what_the_agent_cannot_are_blocked():
 
 def test_the_answer_prompt_says_what_the_agent_cannot_do_and_when_to_ask_for_details():
     assert "cannot send emails, links or password resets" in templates.RESPOND_SYSTEM
-    assert "email address and the last 4 digits" in templates.RESPOND_SYSTEM
+    assert "Never ask for the customer's email address" in templates.RESPOND_SYSTEM  # code asks since D75

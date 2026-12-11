@@ -56,11 +56,23 @@ def _ticket_row(ticket: Ticket) -> dict[str, Any]:
     return {**ticket.as_dict(), "customer": customer, "session_id": ticket.packet.get("session_id")}
 
 
+def _waiting(state: AgentState | None) -> bool:
+    """The customer chased their ticket three times and no person has the chat yet (log D77)."""
+    return state is not None and state.customer_waiting and state.mode == "awaiting_human"
+
+
 def list_tickets(deps: Deps) -> list[dict[str, Any]]:
     """Open first, then by priority, then the customer who has waited longest (P25)."""
     tickets = sorted(deps.tickets.all(), key=lambda t: t.created_at)
     tickets.sort(key=lambda t: (t.status != "open", PRIORITY_ORDER[t.priority]))
-    return [_ticket_row(t) for t in tickets]
+    return [{**_ticket_row(t), "customer_waiting": _ticket_waiting(deps, t)} for t in tickets]
+
+
+def _ticket_waiting(deps: Deps, ticket: Ticket) -> bool:
+    """Shown on the ticket card, worked out from the chat; nothing is written to the ticket (log D77)."""
+    session_id = ticket.packet.get("session_id")
+    state = deps.sessions.get(session_id) if session_id else None
+    return _waiting(state) and state.open_ticket_id == ticket.ticket_id
 
 
 def locate(deps: Deps, ticket_id: str) -> Ticket:
@@ -96,6 +108,7 @@ def list_conversations(deps: Deps) -> list[dict[str, Any]]:
             "mode": state.mode if state else "bot", "human_agent": state.human_agent if state else None,
             "customer": _customer(state.account if state else None),
             "open_ticket_id": state.open_ticket_id if state else None,
+            "customer_waiting": _waiting(state),
             "last_message": last.text[:140] if last else "",
         })
     return rows[:RECENT_CONVERSATIONS]
@@ -108,6 +121,7 @@ def conversation(deps: Deps, session_id: str) -> dict[str, Any]:
     return {
         "session_id": session_id, "mode": state.mode, "human_agent": state.human_agent,
         "account": _customer(state.account), "open_ticket_id": state.open_ticket_id,
+        "customer_waiting": _waiting(state),
         "entries": [e.as_dict() for e in transcript.entries] if transcript else [],
         "tickets": [_ticket_row(t) for t in sorted(tickets, key=lambda t: t.created_at)],
     }
@@ -131,7 +145,7 @@ def take_over(deps: Deps, actor: Actor, session_id: str, force: bool = False) ->
     if not force:
         _guard_owner(actor, state)
     state = replace(_post(deps, state, "system", templates.human_joined(actor.name)), mode="human",
-                    human_agent=actor.name)
+                    human_agent=actor.name, customer_waiting=False)
     deps.sessions.save(state)
     return state
 
@@ -157,7 +171,7 @@ def release(deps: Deps, session_id: str) -> AgentState:
         raise ConsoleError(409, "not_taken_over")
     still_open = _ticket_still_open(deps, state.open_ticket_id)
     state = replace(_post(deps, state, "system", templates.HANDED_BACK),
-                    mode="awaiting_human" if still_open else "bot", human_agent=None,
+                    mode="awaiting_human" if still_open else "bot", human_agent=None, ai_stopped=False, abuse_count=0,
                     open_ticket_id=state.open_ticket_id if still_open else None)
     deps.sessions.save(state)
     return state
@@ -211,6 +225,27 @@ def decide(deps: Deps, actor: Actor, ticket_id: str, decision: str, amount_usd: 
             state = replace(state, mode="bot", open_ticket_id=None)
         deps.sessions.save(state)
     return data
+
+
+def pick_up(deps: Deps, actor: Actor, ticket_id: str) -> dict[str, Any]:
+    """A person starts on the ticket: the customer is told who, once, and the "customer waiting" flag clears
+    (log D78). Picking it up again is a no-op; someone else picking it up is refused, like a takeover."""
+    ticket = locate(deps, ticket_id)
+    if ticket.status != "open":
+        raise ConsoleError(409, "ticket_closed")
+    if ticket.picked_up_by == actor.name:
+        return _ticket_row(ticket)
+    if ticket.picked_up_by is not None:
+        raise ConsoleError(409, "picked_up_by", {"picked_up_by": ticket.picked_up_by})
+    ticket = replace(ticket, picked_up_by=actor.name)
+    deps.tickets.save(ticket)
+    session_id = ticket.packet.get("session_id")
+    state = deps.sessions.get(session_id) if session_id and _owns(deps, session_id) else None
+    if state is not None:
+        if state.mode != "human":  # a person who took over the chat is already talking to the customer
+            state = _post(deps, state, "system", templates.picked_up(actor.name, ticket.team, ticket.ticket_id))
+        deps.sessions.save(replace(state, customer_waiting=False))
+    return _ticket_row(ticket)
 
 
 def settings(deps: Deps) -> dict[str, Any]:

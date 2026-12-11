@@ -32,6 +32,26 @@ async def test_digits_of_the_wrong_length_are_questioned_not_checked():
     assert deps.sessions.get(SID).identity_failures == 0
 
 
+async def test_short_digits_the_classifier_reports_are_questioned_too():  # seen live: last4="42" (log F26)
+    deps = make_deps(C("refund_request"), C("provide_identity", last4="42"))
+    await turn(deps)
+    events = await turn(deps, message="my card ends 42")
+    assert text(events) == templates.DIGITS_WRONG_LENGTH and tools(events) == []
+
+
+async def test_an_email_the_classifier_completed_is_questioned():  # seen live: "dev@example" -> dev@example.com (F26)
+    deps = make_deps(C("refund_request"), C("provide_identity", email="dev@example.com"))
+    await turn(deps)
+    events = await turn(deps, message="dev@example")
+    assert text(events) == templates.EMAIL_INVALID and tools(events) == []
+
+
+async def test_an_email_written_in_capitals_still_counts():
+    deps = make_deps(C("provide_identity", email="maya@example.com", last4="4242"))
+    events = await turn(deps, message="Maya@Example.com 4242")
+    assert "verify_account" in tools(events)
+
+
 async def test_digits_inside_an_email_are_not_mistaken_for_card_digits():
     deps = make_deps(C("refund_request"), C("provide_identity", email="maya42@example.com"))
     await turn(deps)
@@ -130,4 +150,4 @@ async def test_a_full_card_number_never_reaches_history_transcript_or_classifier
     assert text(events).startswith(templates.CARD_NUMBER_HIDDEN)
     stored = [t for _, t in deps.sessions.get(SID).history] + [e.text for e in deps.transcripts.get(SID).entries]
     assert not any("4242424242424242" in t for t in stored)
-    assert llm.seen == ["maya@example.com card ending 4242"]
+    assert llm.seen == ["[email_1] card ending 4242"]  # and since D72 the email is a placeholder too

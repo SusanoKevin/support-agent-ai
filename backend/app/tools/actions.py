@@ -20,7 +20,7 @@ from app.tools.stores import Priority, RefundLedger, Resolution, Team, Ticket, T
 # Limits apply to the total refunded on one charge, across all requests (D19 rule 8).
 REFUND_LIMITS_USD: dict[Tier, float] = {"free": 0.0, "pro": 50.0, "enterprise": 500.0}
 REFUND_FREQUENCY_DAYS = 90
-HIGH_PRIORITY_REASONS = frozenset({"security_or_legal", "outage", "risk_review"})
+HIGH_PRIORITY_REASONS = frozenset({"security_or_legal", "outage", "risk_review", "customer_frustrated"})
 ENTERPRISE_HIGH_REASONS = frozenset({
     "refund_request", "over_tier_limit", "duplicate_charge", "billed_after_cancellation", "refund_failed",
     "outside_refund_window", "refund_appeal", "charge_dispute_unresolved",
@@ -31,9 +31,10 @@ def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:10]}"
 
 
-def ticket_priority(reason: str, tier: Tier | None) -> Priority:
-    """Escalation policy: security, legal and outages are high; Enterprise refund escalations are high."""
-    if reason in HIGH_PRIORITY_REASONS:
+def ticket_priority(reason: str, tier: Tier | None, frustrated: bool = False) -> Priority:
+    """Escalation policy: security, legal and outages are high; Enterprise refund escalations are high; so is any
+    ticket from a customer who was frustrated in this conversation (log D70)."""
+    if reason in HIGH_PRIORITY_REASONS or frustrated:
         return "high"
     if tier == "enterprise" and reason in ENTERPRISE_HIGH_REASONS:
         return "high"

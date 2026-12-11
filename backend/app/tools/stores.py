@@ -49,6 +49,7 @@ class Ticket:
     packet: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
     team: Team = "general"
     resolution: Resolution | None = None
+    picked_up_by: str | None = None  # the person working on it, set through the handoff API (log D78)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +63,7 @@ class Ticket:
             "created_at": self.created_at.isoformat(),
             "packet": dict(self.packet),
             "resolution": self.resolution.as_dict() if self.resolution else None,
+            "picked_up_by": self.picked_up_by,
         }
 
 

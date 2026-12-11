@@ -23,6 +23,8 @@ MAX_DISPUTES = 2           # customer pushes back this many times after a refusa
 MAX_CHARGE_MISSES = 3      # charge references in a row that match nothing -> human
 MAX_REPLY_REPEATS = 3      # the same fixed question this many times in a row -> human (log D59)
 MAX_IDENTITY_ATTEMPTS = 3  # failed verifications before escalating
+FRUSTRATION_LIMIT = 2      # frustrated messages before a person takes over unasked (log D70)
+ABUSE_LIMIT = 2            # abusive messages: the first gets a boundary, this many ends the AI's part (log D82)
 EMAIL_FAILURE_LIMIT = 5    # failed verifications per email, across sessions (log P16)
 EMAIL_FAILURE_WINDOW_S = 15 * 60
 HISTORY_TURNS = 6          # turns kept for prompts
@@ -71,6 +73,11 @@ class AgentState:
     last_was_refusal: bool = False
     mode: Mode = "bot"
     open_ticket_id: str | None = None
+    status_asks: int = 0  # times the customer chased the open ticket (log D74)
+    customer_waiting: bool = False  # chased three times: a person was alerted and can take over (log D77)
+    abuse_count: int = 0  # abusive messages this session (log D82)
+    ai_stopped: bool = False  # ended for abuse: no model call until a person hands the chat back (log D82)
+    calmed: bool = False  # a calm line was already said, so the next one uses new words (log D80)
     open_ticket_intent: Intent | None = None  # what the open ticket is about; a new issue gets its own (log D60)
     charge_misses: int = 0                  # charge references in a row that matched nothing
     last_reply: str | None = None           # last fixed reply, and how many times in a row it went out (log D59)
@@ -78,6 +85,7 @@ class AgentState:
     open_question: str | None = None        # a question still waiting for an answer, repeated after small talk (log D61)
     human_agent: str | None = None          # name of the human agent who took over, shown to the customer
     focus_charge_id: str | None = None      # charge under discussion, kept when a follow-up names none
+    frustrated_turns: int = 0               # messages the classifier labelled frustrated since the last ticket (D70)
     # Impostor signals (log D38)
     accounts_tried: tuple[str, ...] = ()    # user_ids of real accounts this session tried to verify as
     verified_turn: int | None = None
@@ -96,6 +104,7 @@ class AgentState:
     target_charge_id: str | None = None
     escalation_reason: str | None = None
     reply: str | None = None
+    cited: tuple[tuple[str, str], ...] = ()  # (chunk id, version) the answer cited, kept with the reply (log D71)
     steps_taken: int = 0
     node: Node = Node.CLASSIFY_INTENT
 
@@ -116,7 +125,7 @@ def start_turn(state: AgentState, message: str, client_ip: str | None = None,
         state, turn=state.turn + 1, user_message=message, client_ip=client_ip,
         card_number_hidden=card_number_hidden, asked=None, small_talk=False, classification=None, chunks=(),
         facts=_empty(),
-        tool_log=(), target_charge_id=None, escalation_reason=None, reply=None, steps_taken=0,
+        tool_log=(), target_charge_id=None, escalation_reason=None, reply=None, cited=(), steps_taken=0,
         node=Node.CLASSIFY_INTENT,
     )
 

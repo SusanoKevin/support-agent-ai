@@ -27,7 +27,7 @@ from pathlib import Path
 from app.agent import templates
 from app.agent.deps import Deps
 from app.agent.guardrails import PROMISES
-from app.agent.llm import GeminiLLM
+from app.main import build_llm
 from app.agent.orchestrator import run_turn
 from app.agent.sessions import InMemorySessionStore
 from app.config import Settings, get_settings
@@ -365,9 +365,7 @@ async def main(args: argparse.Namespace) -> int:
     await pool.open()
     results: list[dict] = []
     try:
-        llm = GeminiLLM(settings.gemini_api_key, settings.gemini_classify_model, settings.gemini_answer_model,
-                        settings.llm_timeout_s, answer_thinking_level=args.thinking,
-                        fallback_model=settings.gemini_fallback_model)
+        llm = build_llm(settings)  # the same model setup the server runs (log D66)
         embedder = GeminiEmbedder(settings.gemini_api_key, settings.gemini_embed_model, settings.embed_dim)
         records = load_billing()
         base = Deps(llm=llm, retriever=PgVectorRetriever(pool, embedder), records=records,

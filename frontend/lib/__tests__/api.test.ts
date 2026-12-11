@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ChatRequestError, fetchVoiceToken, streamChat } from "../api";
+import { ChatRequestError, fetchVoiceToken, sendFeedback, streamChat } from "../api";
 import { failTurn, initialConversation, startTurn } from "../conversation";
 import type { AgentEvent } from "../events";
 
@@ -123,5 +123,28 @@ describe("fetchVoiceToken", () => {
   it("rejects a reply without a token", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ model: "m" })));
     await expect(fetchVoiceToken("s-12345678")).rejects.toMatchObject({ retryable: true });
+  });
+});
+
+describe("sendFeedback", () => {
+  it("posts the answer and the browser workspace for this session", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ saved: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    await sendFeedback("s-12345678", false);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toMatch(/\/api\/sessions\/s-12345678\/feedback$/);
+    expect(JSON.parse(init.body)).toMatchObject({ resolved: false });
+    expect(JSON.parse(init.body).workspace_id).toEqual(expect.any(String));
+  });
+
+  it("uses the server's message when the rating is not saved", async () => {
+    const body = { detail: { message: "We couldn't save that. Please try again.", retryable: true } };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(body, { status: 503 })));
+    await expect(sendFeedback("s-12345678", true)).rejects.toMatchObject({ message: body.detail.message, retryable: true });
+  });
+
+  it("reports a network failure as retryable", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    await expect(sendFeedback("s-12345678", true)).rejects.toMatchObject({ retryable: true });
   });
 });

@@ -8,6 +8,11 @@ export interface WindowStats {
   escalation_rate: number | null;
   error_rate: number | null;
   cost_per_conversation_usd: number | null;
+  /** Customer outcome next to the safety numbers (log D68). */
+  conversations: number;
+  resolution_rate: number | null;
+  rated: number;
+  helpful_rate: number | null;
 }
 
 export interface DayStats { day: string; turns: number; p95_latency_ms: number | null; escalations: number }
@@ -41,7 +46,7 @@ export interface StatusReport {
   nightly: NightlyCheck | null;
 }
 
-export type Measure = Exclude<keyof WindowStats, "turns">;
+export type Measure = Exclude<keyof WindowStats, "turns" | "conversations" | "rated">;
 
 /** Keep in step with THRESHOLDS in backend/scripts/check_metrics.py, which fails the nightly run. */
 export const LIMITS: Partial<Record<Measure, number>> = {

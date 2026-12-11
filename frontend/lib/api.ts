@@ -110,3 +110,18 @@ export async function fetchStatus(signal?: AbortSignal): Promise<StatusReport> {
   if (!response.ok) throw await errorFrom(response, "Status is unavailable right now.");
   return (await response.json()) as StatusReport;
 }
+
+/** "Did this solve it?" (log D68). The latest answer for a conversation replaces the earlier one. */
+export async function sendFeedback(sessionId: string, resolved: boolean): Promise<void> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}/feedback`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ resolved, workspace_id: getWorkspaceId() }),
+    });
+  } catch {
+    throw new ChatRequestError("Could not reach the support service. Check your connection and try again.", true);
+  }
+  if (!response.ok) throw await errorFrom(response, "We couldn't save that. Please try again.");
+}

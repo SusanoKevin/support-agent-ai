@@ -1,5 +1,6 @@
 """Vector retrieval over pgvector."""
 
+import hashlib
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
@@ -26,6 +27,11 @@ class Chunk:
     text: str
     tiers: tuple[str, ...]
     similarity: float
+
+    @property
+    def version(self) -> str:
+        """A hash of the text the model read, so a reply's record names the exact policy wording (log D71)."""
+        return hashlib.sha256(self.text.encode()).hexdigest()[:12]
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)

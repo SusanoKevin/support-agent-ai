@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 
 from app.agent import nodes, templates
+from app.agent.alerts import Alert
 from app.agent.deps import Deps
 from app.agent.llm import LLMError, Usage
 from app.agent.metrics import TurnMetric
@@ -76,6 +77,15 @@ def _turn_metric(deps: Deps, session_id: str, workspace: str, started: float,
     )
 
 
+async def _alert(deps: Deps, alert: Alert) -> None:
+    """Sent after `done`, like metrics: the customer already has the reply, and a failed alert never breaks the chat.
+    The flag in the handoff API is set either way (log D77)."""
+    try:
+        await deps.alerts.send(alert)
+    except Exception:
+        logger.warning("Could not send the %s alert for session %s", alert.kind, alert.session_id, exc_info=True)
+
+
 async def _record(deps: Deps, metric: TurnMetric) -> None:
     """Monitoring must never break a chat: a failed write is logged, and the customer already has `done`."""
     try:
@@ -100,7 +110,9 @@ async def run_turn(session_id: str, message: str, deps: Deps, client_ip: str | N
     turn_started = time.perf_counter()
     calls: list[tuple[Node, tuple[Usage, ...]]] = []
     seen: list[Event] = []
-    if deps.ai_paused:  # the support team paused the AI: straight to a person, no model call (P21)
+    if state.ai_stopped:  # ended for abuse: the fixed line, no model call, until a person hands back (log D82)
+        state = replace(state, node=Node.RESPOND, reply=templates.AI_STOPPED, small_talk=True)
+    elif deps.ai_paused:  # the support team paused the AI: straight to a person, no model call (P21)
         ticket = deps.tickets.get(state.open_ticket_id) if state.open_ticket_id else None
         state = (replace(state, node=Node.RESPOND, reply=templates.awaiting_human(ticket.ticket_id))
                  if ticket is not None and ticket.status == "open"
@@ -136,6 +148,12 @@ async def run_turn(session_id: str, message: str, deps: Deps, client_ip: str | N
         state = replace(step.state, steps_taken=step.state.steps_taken + 1)
 
     deps.sessions.save(finish_turn(state, state.reply or ""))
-    deps.transcripts.append(session_id, workspace, "assistant", state.reply or "", deps.now())
-    yield DoneEvent(session_id=session_id)
+    deps.transcripts.append(session_id, workspace, "assistant", state.reply or "", deps.now(), citations=state.cited)
+    yield DoneEvent(session_id=session_id, type_identity=state.asked in nodes.IDENTITY_ASKS)
+    if state.customer_waiting and not saved.customer_waiting:
+        await _alert(deps, Alert(kind="customer_waiting", session_id=session_id, workspace_id=workspace,
+                                 ticket_id=state.open_ticket_id, asks=state.status_asks, at=deps.now().isoformat()))
+    if state.ai_stopped and not saved.ai_stopped:  # ended for abuse: the team decides whether to reply (log D82)
+        await _alert(deps, Alert(kind="abusive_customer", session_id=session_id, workspace_id=workspace,
+                                 ticket_id=state.open_ticket_id, asks=state.abuse_count, at=deps.now().isoformat()))
     await _record(deps, _turn_metric(deps, session_id, workspace, turn_started, calls, seen))

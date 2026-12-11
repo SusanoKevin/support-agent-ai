@@ -7,7 +7,11 @@ import { formatRate, judge, modelsLabel, nightlyHeadline, turnOutcome, type Meas
 
 const REFRESH_MS = 60_000;
 
+// Resolution sits next to the checks on purpose: a bot can look "resolved" by keeping people from the team or by
+// answering without checks (Klarna, Intercom; log D68).
 const TILES: { measure: Measure; label: string; show: (v: number | null) => string }[] = [
+  { measure: "resolution_rate", label: "Solved without a person (and not rated no)", show: formatRate },
+  { measure: "helpful_rate", label: "Customers who said it helped", show: formatRate },
   { measure: "p95_latency_ms", label: "Slowest 5% of replies", show: (v) => (v === null ? "-" : formatMs(v)) },
   { measure: "escalation_rate", label: "Passed to a person", show: formatRate },
   { measure: "redraft_rate", label: "Answers rewritten by the checks", show: formatRate },
@@ -19,7 +23,7 @@ const TILES: { measure: Measure; label: string; show: (v: number | null) => stri
 function Window({ title, stats }: { title: string; stats: WindowStats }) {
   return (
     <section className="mt-8">
-      <h2 className="text-sm font-semibold">{title} <span className="font-normal text-muted">· {stats.turns} turns</span></h2>
+      <h2 className="text-sm font-semibold">{title} <span className="font-normal text-muted">· {stats.turns} turns, {stats.conversations} conversations, {stats.rated} rated</span></h2>
       <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
         {TILES.map(({ measure, label, show }) => {
           const value = stats[measure];
@@ -68,7 +72,8 @@ export default function StatusPage() {
       <h1 className="text-2xl font-semibold tracking-tight">Status</h1>
       <p className="mt-1 text-sm text-muted">
         How the support agent is doing, from every conversation. No message text or customer details are kept: only
-        timings, which model answered, whether the safety checks rewrote an answer, handoffs, errors and cost.
+        timings, which model answered, whether the safety checks rewrote an answer, handoffs, errors, cost, and
+        the customer&apos;s yes or no to &ldquo;Did this solve it?&rdquo;.
       </p>
       {error && <p role="alert" className="mt-6 text-sm text-bad">{error}</p>}
       {!report && !error && <p className="mt-6 text-sm text-muted">Loading status...</p>}

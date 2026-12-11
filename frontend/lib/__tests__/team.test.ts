@@ -29,9 +29,49 @@ describe("parseTickets", () => {
     expect(t.customer).toBe("Unverified customer");
   });
 
+  it("reads the customer-waiting flag, false when absent (log D77)", () => {
+    expect(parseTickets({ tickets: [{ ...row, customer_waiting: true }] })[0].customerWaiting).toBe(true);
+    expect(parseTickets({ tickets: [row] })[0].customerWaiting).toBe(false);
+  });
+
+  it("reads who picked the ticket up, null when nobody has (log D78)", () => {
+    expect(parseTickets({ tickets: [{ ...row, picked_up_by: "Kim" }] })[0].pickedUpBy).toBe("Kim");
+    expect(parseTickets({ tickets: [row] })[0].pickedUpBy).toBeNull();
+  });
+
   it("drops malformed rows instead of throwing", () => {
     expect(parseTickets({ tickets: [{ nope: 1 }, row] })).toHaveLength(1);
     expect(parseTickets(null)).toEqual([]);
+  });
+
+  it("reads the handoff briefing, keeping only text lines (log D69)", () => {
+    const briefing = {
+      problem: "My invoice shows the wrong company name", latest: "get me a person", why_now: "Customer asked for a person",
+      identity: "Not verified", checked: ["Searched the help articles", 7], customer_was_told: ["Here is what I found"],
+      customer_messages: 2, pushback: 1, earlier_tickets: [{ ticket_id: "tk_0", summary: "Earlier", status: "resolved" }, "junk"],
+    };
+    const [t] = parseTickets({ tickets: [{ ...row, packet: { ...row.packet, briefing } }] });
+    expect(t.briefing).toEqual({
+      problem: "My invoice shows the wrong company name", latest: "get me a person", whyNow: "Customer asked for a person",
+      identity: "Not verified", checked: ["Searched the help articles"], told: ["Here is what I found"], pushback: 1,
+      earlier: [{ id: "tk_0", summary: "Earlier", status: "resolved" }], mood: "", conduct: "",
+    });
+  });
+
+  it("reads the mood and conduct lines so the person knows how the chat went (log D70, D82)", () => {
+    const briefing = { problem: "x", mood: "Frustrated in 2 messages", conduct: "Abusive in 2 messages" };
+    const [t] = parseTickets({ tickets: [{ ...row, packet: { ...row.packet, briefing } }] });
+    expect([t.briefing?.mood, t.briefing?.conduct]).toEqual(["Frustrated in 2 messages", "Abusive in 2 messages"]);
+  });
+
+  it("shows the mood at filing and while waiting together (log D83)", () => {
+    const briefing = { mood: "Frustrated in 2 messages", mood_waiting: "Frustrated in 1 message while waiting" };
+    const [t] = parseTickets({ tickets: [{ ...row, packet: { ...row.packet, briefing } }] });
+    expect(t.briefing?.mood).toBe("Frustrated in 2 messages; Frustrated in 1 message while waiting");
+  });
+
+  it("has no briefing for a ticket filed before briefings existed", () => {
+    expect(parseTickets({ tickets: [row] })[0].briefing).toBeNull();
   });
 
   it("reads the decision once a person has made one", () => {

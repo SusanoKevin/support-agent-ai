@@ -12,6 +12,20 @@ export interface RefundTriage {
   limitUsd: number | null;
 }
 
+/** What the person reads before answering (log D69). Built by the backend from state, never model-written. */
+export interface Briefing {
+  problem: string;
+  latest: string;
+  whyNow: string;
+  identity: string;
+  checked: string[];
+  told: string[];
+  pushback: number;
+  earlier: { id: string; summary: string; status: string }[];
+  mood: string;
+  conduct: string;
+}
+
 export interface TeamTicket {
   id: string;
   summary: string;
@@ -21,6 +35,11 @@ export interface TeamTicket {
   customer: string;
   sessionId: string | null;
   refund: RefundTriage | null;
+  briefing: Briefing | null;
+  /** The customer chased this ticket three times and no person has the chat (log D77). */
+  customerWaiting: boolean;
+  /** Who is working on it, set by the pick-up action (log D78). */
+  pickedUpBy: string | null;
   resolution: { decision: string; reviewer: string; amountUsd: number | null } | null;
 }
 
@@ -41,6 +60,29 @@ function parseTriage(packet: unknown): RefundTriage | null {
   return { verdict, rule: str(triage.rule), amountUsd, limitUsd: num(triage.limit_usd) };
 }
 
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+
+function parseBriefing(packet: unknown): Briefing | null {
+  const b = isObject(packet) ? packet.briefing : null;
+  if (!isObject(b)) return null;
+  const earlier = (Array.isArray(b.earlier_tickets) ? b.earlier_tickets : []).flatMap((t) => {
+    const id = isObject(t) ? str(t.ticket_id) : null;
+    return isObject(t) && id !== null ? [{ id, summary: str(t.summary) ?? "", status: str(t.status) ?? "" }] : [];
+  });
+  return {
+    problem: str(b.problem) ?? "",
+    latest: str(b.latest) ?? "",
+    whyNow: str(b.why_now) ?? "",
+    identity: str(b.identity) ?? "",
+    checked: strings(b.checked),
+    told: strings(b.customer_was_told),
+    pushback: num(b.pushback) ?? 0,
+    earlier,
+    mood: [str(b.mood), str(b.mood_waiting)].filter(Boolean).join("; "),  // at filing, then while waiting (log D83)
+    conduct: str(b.conduct) ?? "",
+  };
+}
+
 function parseRow(row: unknown): TeamTicket | null {
   if (!isObject(row)) return null;
   const id = str(row.ticket_id);
@@ -57,6 +99,9 @@ function parseRow(row: unknown): TeamTicket | null {
     customer: customer ?? "Unverified customer",
     sessionId: str(row.session_id),
     refund: parseTriage(row.packet),
+    briefing: parseBriefing(row.packet),
+    customerWaiting: row.customer_waiting === true,
+    pickedUpBy: str(row.picked_up_by),
     resolution: res && { decision: str(res.decision) ?? "", reviewer: str(res.reviewer) ?? "", amountUsd: num(res.amount_usd) },
   };
 }
@@ -100,6 +145,7 @@ export const fetchTickets = async () => parseTickets(await call("/tickets"));
 export const decide = (ticketId: string, decision: Decision, note: string, amountUsd: number | null) =>
   call(`/tickets/${encodeURIComponent(ticketId)}/decision`, { decision, note, ...(decision === "approve" ? { amount_usd: amountUsd } : {}) });
 
+export const pickUp = (ticketId: string) => call(`/tickets/${encodeURIComponent(ticketId)}/pick-up`, {});
 export const takeOver = (sessionId: string) => call(`/conversations/${encodeURIComponent(sessionId)}/takeover`, { force: true });
 export const sendAsTeam = (sessionId: string, text: string) => call(`/conversations/${encodeURIComponent(sessionId)}/messages`, { text });
 export const handBack = (sessionId: string) => call(`/conversations/${encodeURIComponent(sessionId)}/release`, {});

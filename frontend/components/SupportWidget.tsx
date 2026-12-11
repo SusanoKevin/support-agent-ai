@@ -4,7 +4,9 @@ import { ChatRequestError, fetchUpdates, streamChat } from "@/lib/api";
 import { onAskAgent } from "@/lib/askAgent";
 import { applyEvent, applyUpdates, failTurn, initialConversation, sessionTotals, startTurn, type Channel, type Conversation } from "@/lib/conversation";
 import { getServerSessionId, getSessionId, resetSessionId, subscribeSessionId } from "@/lib/session";
+import { voiceReply } from "@/lib/voice/tools";
 import { Composer } from "./chat/Composer";
+import { FeedbackBar } from "./chat/FeedbackBar";
 import { MessageBubble } from "./chat/MessageBubble";
 import { TraceDrawer } from "./observability/TraceDrawer";
 import { TeamPanel } from "./team/TeamPanel";
@@ -80,9 +82,11 @@ export function SupportWidget() {
     abortRef.current = controller;
     setConversation((c) => startTurn(c, text, via));
     let reply = "";
+    let typeIdentity = false;
     try {
       for await (const event of streamChat(sessionId, text, controller.signal)) {
         if (event.event === "token") reply += event.data.text;
+        if (event.event === "done") typeIdentity = event.data.type_identity === true;
         setConversation((c) => applyEvent(c, event));
       }
     } catch (error: unknown) {
@@ -96,7 +100,15 @@ export function SupportWidget() {
     }
     // A stream that closed without `done` must not leave the input locked.
     setConversation((c) => (c.busy ? failTurn(c, { code: "incomplete", message: "The reply was cut off.", retryable: true }) : c));
-    return reply || AGENT_FAILED;
+    if (!reply) return AGENT_FAILED;
+    if (via === "voice" && typeIdentity) showComposer(); // details are typed, not spoken (log D76)
+    return via === "voice" ? voiceReply(reply, typeIdentity) : reply;
+  }
+
+  /** Back to the chat view with the cursor in the message box; the call keeps running. */
+  function showComposer() {
+    setView("chat");
+    requestAnimationFrame(() => document.getElementById("composer")?.focus());
   }
 
   function send(text: string) {
@@ -133,6 +145,9 @@ export function SupportWidget() {
   }
 
   const lastIndex = conversation.messages.length - 1;
+  // Asked once the AI has answered something and the chat is quiet; not while a person has it (log D68).
+  const canRate = Boolean(sessionId) && !conversation.busy && conversation.mode === "bot"
+    && conversation.messages.some((m) => m.role === "assistant" && m.text !== "");
   const lastPrompt = conversation.lastPrompt;
   const retry = lastPrompt ? () => send(lastPrompt) : undefined;
   const title = view === "team" ? "Support team view" : view === "voice" ? "Voice call" : isHumanMode ? `${conversation.humanAgent ?? "Our team"} (Support team)` : "Support Agent";
@@ -205,6 +220,7 @@ export function SupportWidget() {
                   Voice call in progress. Tap to return.
                 </button>
               )}
+              {canRate && <FeedbackBar key={sessionId} sessionId={sessionId} />}
               <Composer disabled={conversation.busy || !sessionId} onSend={send} onMic={isHumanMode ? undefined : startVoice} />
             </>
           )}

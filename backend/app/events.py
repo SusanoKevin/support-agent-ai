@@ -64,3 +64,4 @@ class ErrorEvent(Event):
 class DoneEvent(Event):
     event = "done"
     session_id: str
+    type_identity: bool = False  # the reply asks for identity: voice asks the customer to type it (log D76)

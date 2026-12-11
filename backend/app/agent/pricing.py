@@ -15,6 +15,8 @@ TOKENS_PER_PRICE_UNIT = 1_000_000
 PRICES_USD_PER_M = MappingProxyType({
     "gemini-3.8-flash": (0.75, 3.75),
     "gemini-3.5-flash-lite": (0.30, 2.50),
+    "nvidia/nemotron-3.5-bolt-e4b": (0.0, 0.0),  # NIM free tier (log D66)
+    "nvidia/nemotron-3-ultra-550b-a55b": (0.0, 0.0),  # NIM free tier (log D86)
 })
 
 

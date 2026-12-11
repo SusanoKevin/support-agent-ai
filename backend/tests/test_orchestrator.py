@@ -73,7 +73,7 @@ def make_deps(*script: Classification, answers=None, failure_rate=0.0, retriever
     return Deps(
         llm=FakeLLM(list(script), answers, classify_error), retriever=retriever or FakeRetriever(), records=records,
         ledger=InMemoryRefundLedger(records.refunds), tickets=InMemoryTicketStore(), sessions=InMemorySessionStore(),
-        settings=Settings(_env_file=None, simulate_tool_failure_rate=failure_rate),
+        settings=Settings(_env_file=None, simulate_tool_failure_rate=failure_rate, reword_fixed_replies=False),
         today=lambda: TODAY, rng=random.Random(0), retry_delay_s=0,
     )
 
@@ -478,8 +478,8 @@ async def test_hyphenated_text_is_not_read_as_a_negative_amount():  # L35 guard 
 
 
 async def test_malformed_citation_group_is_cleaned_before_streaming():  # L37 live
-    events = await turn(make_deps(C("policy_question"), answers=["Up to $50 [refunds:1:0, account facts]."]))
-    assert text(events) == "Up to $50 [refunds:1:0]."
+    events = await turn(make_deps(C("policy_question"), answers=["Up to the limit [refunds:1:0, account facts]."]))
+    assert text(events) == "Up to the limit [refunds:1:0]."
 
 
 async def test_unknown_id_inside_a_malformed_group_still_fails_the_gate():  # L37
@@ -586,6 +586,33 @@ async def test_answer_that_makes_a_promise_is_regenerated_then_escalated():  # l
     assert esc.reason == "promise_in_answer"
     assert "eligible" not in text(events) and "receive" not in text(events)
     assert deps.tickets.get(esc.ticket_id).team == "general"
+
+
+PROMISING_DRAFTS = ["You'll get your money back [refunds:1:0].", "You will receive it soon [refunds:1:0]."]
+
+
+async def test_money_question_with_two_failed_drafts_gets_a_fixed_reply_not_a_ticket():  # L49, log D65
+    deps = make_deps(C("billing_dispute", **MAYA), answers=PROMISING_DRAFTS)
+    events = await turn(deps)
+    assert escalation(events) is None
+    assert "create_ticket" not in tools(events)
+    assert text(events) == templates.REFUND_DECIDED_BY_PERSON
+    assert "get your money back" not in text(events)
+
+
+async def test_naming_a_charge_after_the_fixed_reply_files_the_request():  # L49, log D65
+    deps = make_deps(C("billing_dispute", **MAYA), C("refund_request", amount_usd=30, charge_ref="in_m1"),
+                     answers=PROMISING_DRAFTS)
+    first = await turn(deps)
+    assert text(first) == templates.REFUND_DECIDED_BY_PERSON
+    second = await turn(deps, message="yes, the $30 on in_m1")
+    assert escalation(second).reason == "refund_request"
+    assert "I've filed your request" in text(second)
+
+
+async def test_general_question_with_two_failed_drafts_still_escalates():  # L49 fallback is money questions only
+    deps = make_deps(C("policy_question"), answers=PROMISING_DRAFTS)
+    assert escalation(await turn(deps)).reason == "promise_in_answer"
 
 
 async def test_promising_first_draft_is_replaced_by_a_safe_one():

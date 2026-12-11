@@ -10,4 +10,4 @@ export type AgentEvent =
   | { event: "escalation"; data: { reason: string; ticket_id: string | null; priority: Priority | null } }
   | { event: "trace"; data: { step: string; latency_ms: number; model: string | null; tokens_in: number; tokens_out: number; cost_usd: number } }
   | { event: "error"; data: { code: string; message: string; retryable: boolean } }
-  | { event: "done"; data: { session_id: string } };
+  | { event: "done"; data: { session_id: string; type_identity?: boolean } };

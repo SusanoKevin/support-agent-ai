@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { ASK_TOOL, answerToolCall } from "../tools";
+import { ASK_TOOL, TYPE_IDENTITY_NOTE, answerToolCall, voiceReply } from "../tools";
 
 describe("voice tool calls", () => {
   it("sends the customer's request to the chat agent and returns its reply without citations", async () => {
@@ -27,5 +27,18 @@ describe("voice tool calls", () => {
     const ask = vi.fn().mockResolvedValue("ok");
     await answerToolCall({ id: "c1", name: ASK_TOOL, args: { message: "x".repeat(2500) } }, ask);
     expect(ask.mock.calls[0][0]).toHaveLength(2000);
+  });
+});
+
+describe("typed identity for voice (D76)", () => {
+  it("adds a note asking the customer to type their details when the agent wants them", () => {
+    const reply = voiceReply("Please share your email and the last 4 digits of your card.", true);
+    expect(reply).toContain("Please share your email");
+    expect(reply).toContain(TYPE_IDENTITY_NOTE);
+    expect(TYPE_IDENTITY_NOTE).toMatch(/type/i);
+  });
+
+  it("leaves other replies alone", () => {
+    expect(voiceReply("Refunds go back to your card.", false)).toBe("Refunds go back to your card.");
   });
 });

@@ -63,3 +63,16 @@ create table if not exists eval_runs (
 );
 
 alter table eval_runs enable row level security;
+
+-- The customer's answer to "Did this solve it?", one row per conversation; a new answer replaces the old (log D68).
+-- Yes or no only, nothing typed. Shown on /status next to the share of conversations that needed a person.
+create table if not exists conversation_feedback (
+    session_id   text primary key,
+    workspace_id text not null,
+    at           timestamptz not null,
+    resolved     boolean not null
+);
+
+create index if not exists conversation_feedback_at on conversation_feedback (at);
+
+alter table conversation_feedback enable row level security;

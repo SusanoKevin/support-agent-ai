@@ -18,6 +18,15 @@ class Settings(BaseSettings):
     llm_timeout_s: float = Field(default=20.0, gt=0, le=120)
     # Empty = the model's default. "low" trades reasoning depth for speed (log P10); "minimal" 400s on 3.8 Flash.
     gemini_answer_thinking_level: Literal["", "low", "medium", "high"] = ""
+    # Set to turn on the NVIDIA NIM backup (log D66); empty = Gemini alone. Bolt passed 41/43 in the P27 trial.
+    nvidia_api_key: str = ""
+    # Let the model reword safe fixed replies (identity asks, small talk) to fit the conversation; a gate falls
+    # back to the fixed text (log D67).
+    reword_fixed_replies: bool = True
+    # Ultra labelled 15/16 in the D86 scoring (bolt 8/16); bolt caught 20/21 bad drafts as the shadow checker.
+    nim_model: str = "nvidia/nemotron-3-ultra-550b-a55b"
+    nim_checker_model: str = "nvidia/nemotron-3.5-bolt-e4b"  # empty = no second-model review (log D86)
+    backup_cooldown_s: float = Field(default=60.0, ge=0, le=3600)  # how long a failed provider is skipped
     # Probed 2026-11-20: gemini-3.8-live and gemini-2.5-flash-native-audio-preview-12-2025 both work for this key.
     gemini_live_model: str = "gemini-3.8-live"
     voice_token_ttl_min: int = Field(default=30, ge=1, le=120)  # how long one voice session may last
@@ -45,6 +54,10 @@ class Settings(BaseSettings):
     # Public demo only: the browser's support-team panel calls /api/agent/* without the token. Each call is still
     # scoped to the caller's own workspace (its own mock company), so a visitor can only act on their own data.
     handoff_demo_open: bool = False
+    # Optional: a URL that receives a JSON alert when a customer keeps waiting on a ticket (log D77). Empty = off.
+    handoff_webhook_url: str = ""
+    # Signs each alert (HMAC-SHA256, X-Signature header). Required: without it the webhook stays off (log D78).
+    handoff_webhook_secret: str = ""
 
 
 @lru_cache
