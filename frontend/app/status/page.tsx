@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { DayBars } from "@/components/status/DayBars";
 import { fetchStatus } from "@/lib/api";
 import { formatMs, formatUsd } from "@/lib/format";
-import { formatRate, judge, modelsLabel, nightlyHeadline, turnOutcome, type Measure, type StatusReport, type WindowStats } from "@/lib/status";
+import { formatRate, gateLines, judge, modelsLabel, nightlyHeadline, turnOutcome, type Measure, type StatusReport, type WindowStats } from "@/lib/status";
 
 const REFRESH_MS = 60_000;
 
@@ -41,7 +41,30 @@ function Window({ title, stats }: { title: string; stats: WindowStats }) {
           );
         })}
       </div>
+      <GateCounts counts={stats.gate_blocks} />
     </section>
+  );
+}
+
+/** How often each answer check sent a draft back (log D90): a check that suddenly fires more is worth a look. */
+function GateCounts({ counts }: { counts: Record<string, number> | undefined }) {
+  const lines = gateLines(counts);
+  return (
+    <div className="mt-3 rounded-2xl border border-line bg-surface p-4">
+      <p className="text-xs text-muted">Drafts the answer checks sent back</p>
+      {lines.length === 0 ? (
+        <p className="mt-1 text-sm">None</p>
+      ) : (
+        <ul className="mt-2 grid gap-1 text-sm sm:grid-cols-2">
+          {lines.map(({ label, count }) => (
+            <li key={label} className="flex justify-between gap-3">
+              <span>{label}</span>
+              <span className="font-semibold tabular-nums">{count}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 

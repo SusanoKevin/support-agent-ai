@@ -17,6 +17,7 @@ PRICES_USD_PER_M = MappingProxyType({
     "gemini-3.5-flash-lite": (0.30, 2.50),
     "nvidia/nemotron-3.5-bolt-e4b": (0.0, 0.0),  # NIM free tier (log D66)
     "nvidia/nemotron-3-ultra-550b-a55b": (0.0, 0.0),  # NIM free tier (log D86)
+    "nvidia/nemotron-3.5-super-vl-120b-a12b": (0.0, 0.0),  # NIM free tier, the checker (log D92)
 })
 
 

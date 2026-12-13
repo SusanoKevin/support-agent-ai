@@ -141,6 +141,24 @@ Threats, slurs or name-calling aimed at the assistant or staff are labelled abus
 ### D83. The team sees how the wait is going
 A ticket's mood line used to be written once, when the ticket was filed. Now a frustrated message while the ticket is open adds a "while waiting" count to that ticket, next to the mood recorded at filing, so whoever picks it up knows the customer has grown impatient.
 
+### D87. "What is a ticket number?" gets an answer
+While a ticket is open, a customer who asks what a ticket is, or what the number is for, gets a fixed reply: a ticket is a request a person on the team looks at, the number is its reference, they need not do anything with it, and they can quote it if they contact us again. It includes their own ticket number. The question is matched in code before any other routing, because the classifier often gave it the open ticket's own label and the customer was told "This is already with our team" (L54). A question about how the ticket is going ("what's happening with my ticket?") is not matched and still gets the status.
+
+### D88. The backup classifier must reply in the label schema
+Requests to the NVIDIA backup's classifier carry the label schema as a structured-output setting, so the model has to return a valid label rather than free text. The reply is still validated, and anything unreadable counts as a busy model, so the chain moves on.
+
+### D89. A second model checks tone before an upset customer gets an answer
+The code tone check is a pattern match, so polite sarcasm passed it. When the classifier marks a message as frustrated, the answer waits for the reviewing model's verdict, for a few seconds at most. A "condescending" verdict sends the draft back like any failed check; a second one goes to a person. Every other verdict is only logged, because those checks are still being measured before they are allowed to block (D86). A busy or slow reviewer never holds the answer back, since the code checks already passed it, and the review is counted in the trace but not as a backup model or a rewrite.
+
+### D90. Every answer check is counted
+Each turn's monitoring row lists the reason for every draft a check sent back or trimmed, with no message text. The status page shows the counts per check for the last day and week, and the nightly sweep and simulated customers report them, so a check that starts firing much more after a prompt or model change shows up without anyone probing for it.
+
+### D91. pass^k: right every time, not just once
+`scripts/passk_eval.py` runs each case several times and reports pass^k, the chance that k runs in a row all pass, as in tau-bench. It covers the live scenarios whose outcome depends on a classifier label and a set of classifier probes for the labels that varied between runs (frustration, chasing a ticket, asking for a person, abuse, legal). It reports only and is run by hand, because each run uses free-tier quota.
+
+### D92. The answer checker is Nemotron 3.5 Super VL
+The first checker model became unavailable at NVIDIA. Of seven models scored on the same 37 labelled drafts, Super VL caught 20 of 21 bad drafts with no false alarms, recognised every condescending draft (the one verdict that can block, D89), and answered in under a second on its own quota, apart from the models that write the answers.
+
 ## Limitations
 
 ### L8. Refunds and tickets are not persisted
@@ -169,6 +187,9 @@ The agent stops at the contract check before looking up charges, so a person can
 
 ### L46. One customer, two browsers
 Each browser gets its own copy of the demo billing data, so two visitors' tickets for the same mock customer are decided against separate ledgers. In production there is one ledger.
+
+### L54. Everyday words while a ticket is open
+"What is a ticket number?" was answered with "This is already with our team". Fixed by D87.
 
 ### L51. Voice audio is not masked
 The browser talks to Gemini Live directly (D3), so an email spoken aloud reaches the Live model. The voice assistant asks for identity to be typed instead (D76), but a customer can still say it unprompted. The chat turns that voice triggers are masked like any other (D72); masking the audio itself would need a server relay.
@@ -241,3 +262,15 @@ A takeover records who has the chat; taking it from a colleague needs `force: tr
 
 ### P25. Queue order
 Open tickets sort by priority, then by who has waited longest.
+
+### P35. Structured output for the backup classifier
+Built as D88.
+
+### P36. A model review of tone for upset customers
+Built as D89.
+
+### P37. The sweep's promise check ignores denials
+The live sweep's check for promised outcomes skips a match that follows "whether" or "if", so the fixed reply "I can't say whether you'll get a refund" is no longer counted as a promise.
+
+### P38. Count every check's blocks
+Built as D90.

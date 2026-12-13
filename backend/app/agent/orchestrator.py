@@ -59,21 +59,26 @@ def _guard_steps(state: AgentState, max_steps: int) -> AgentState:
 
 
 def _turn_metric(deps: Deps, session_id: str, workspace: str, started: float,
-                 calls: list[tuple[Node, tuple[Usage, ...]]], events: list[Event]) -> TurnMetric:
+                 calls: list[tuple[Node, tuple[Usage, ...]]], events: list[Event],
+                 gate_blocks: tuple[str, ...] = ()) -> TurnMetric:
     """Summarise one turn for monitoring (log D62). Reads only events and usage, never the message."""
     configured = {Node.CLASSIFY_INTENT: deps.settings.gemini_classify_model,
                   Node.RESPOND: deps.settings.gemini_answer_model}
     usages = [u for _, step_usage in calls for u in step_usage]
+    # The tone review on upset turns (log D89) is neither a fallback nor a second draft.
+    drafts = [(node, [u for u in step_usage if u.model != deps.settings.nim_checker_model])
+              for node, step_usage in calls]
     return TurnMetric(
         at=deps.now(), workspace_id=deps.workspace_id or workspace, session_id=session_id,
         latency_ms=round((time.perf_counter() - started) * 1000, 1),
         models=tuple(u.model for u in usages),
-        used_fallback=any(u.model != configured[node] for node, step_usage in calls if node in configured
+        used_fallback=any(u.model != configured[node] for node, step_usage in drafts if node in configured
                           for u in step_usage),
-        redrafts=sum(max(len(step_usage) - 1, 0) for node, step_usage in calls if node == Node.RESPOND),
+        redrafts=sum(max(len(step_usage) - 1, 0) for node, step_usage in drafts if node == Node.RESPOND),
         escalation_reason=next((e.reason for e in events if isinstance(e, EscalationEvent)), None),
         error_code=next((e.code for e in events if isinstance(e, ErrorEvent)), None),
         cost_usd=round(sum(cost_usd(u) for u in usages), COST_DECIMALS),
+        gate_blocks=gate_blocks,
     )
 
 
@@ -110,6 +115,7 @@ async def run_turn(session_id: str, message: str, deps: Deps, client_ip: str | N
     turn_started = time.perf_counter()
     calls: list[tuple[Node, tuple[Usage, ...]]] = []
     seen: list[Event] = []
+    gate_blocks: tuple[str, ...] = ()
     if state.ai_stopped:  # ended for abuse: the fixed line, no model call, until a person hands back (log D82)
         state = replace(state, node=Node.RESPOND, reply=templates.AI_STOPPED, small_talk=True)
     elif deps.ai_paused:  # the support team paused the AI: straight to a person, no model call (P21)
@@ -138,6 +144,7 @@ async def run_turn(session_id: str, message: str, deps: Deps, client_ip: str | N
                             steps_taken=state.steps_taken + 1)
             continue
         calls.append((node, step.usage))
+        gate_blocks = (*gate_blocks, *step.gate_blocks)
         seen.extend(step.events)
         for event in step.events:
             yield event
@@ -156,4 +163,4 @@ async def run_turn(session_id: str, message: str, deps: Deps, client_ip: str | N
     if state.ai_stopped and not saved.ai_stopped:  # ended for abuse: the team decides whether to reply (log D82)
         await _alert(deps, Alert(kind="abusive_customer", session_id=session_id, workspace_id=workspace,
                                  ticket_id=state.open_ticket_id, asks=state.abuse_count, at=deps.now().isoformat()))
-    await _record(deps, _turn_metric(deps, session_id, workspace, turn_started, calls, seen))
+    await _record(deps, _turn_metric(deps, session_id, workspace, turn_started, calls, seen, gate_blocks))

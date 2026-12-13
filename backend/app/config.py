@@ -23,9 +23,13 @@ class Settings(BaseSettings):
     # Let the model reword safe fixed replies (identity asks, small talk) to fit the conversation; a gate falls
     # back to the fixed text (log D67).
     reword_fixed_replies: bool = True
-    # Ultra labelled 15/16 in the D86 scoring (bolt 8/16); bolt caught 20/21 bad drafts as the shadow checker.
+    # Ultra labelled 15/16 in the D86 scoring (bolt 8/16). Checker: Super VL caught 20/21 bad drafts with 0/16 false
+    # alarms and 4/4 condescending, twice (log D92); bolt, the first checker, is degraded at NVIDIA.
     nim_model: str = "nvidia/nemotron-3-ultra-550b-a55b"
-    nim_checker_model: str = "nvidia/nemotron-3.5-bolt-e4b"  # empty = no second-model review (log D86)
+    nim_checker_model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"  # empty = no second-model review (log D86)
+    # Upset customers only: the checker's tone verdict is awaited this long before the checked answer goes out
+    # anyway (log D89, P36).
+    tone_review_timeout_s: float = Field(default=4.0, gt=0, le=30)
     backup_cooldown_s: float = Field(default=60.0, ge=0, le=3600)  # how long a failed provider is skipped
     # Probed 2026-11-20: gemini-3.8-live and gemini-2.5-flash-native-audio-preview-12-2025 both work for this key.
     gemini_live_model: str = "gemini-3.8-live"

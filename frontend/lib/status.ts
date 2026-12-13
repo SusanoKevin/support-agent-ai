@@ -13,6 +13,8 @@ export interface WindowStats {
   resolution_rate: number | null;
   rated: number;
   helpful_rate: number | null;
+  /** Drafts each answer check sent back (log D90); missing from servers older than that. */
+  gate_blocks?: Record<string, number>;
 }
 
 export interface DayStats { day: string; turns: number; p95_latency_ms: number | null; escalations: number }
@@ -25,6 +27,7 @@ export interface RecentTurn {
   redrafts: number;
   escalation_reason: string | null;
   error_code: string | null;
+  gate_blocks?: string[];
 }
 
 export interface NightlyCheck {
@@ -46,7 +49,7 @@ export interface StatusReport {
   nightly: NightlyCheck | null;
 }
 
-export type Measure = Exclude<keyof WindowStats, "turns" | "conversations" | "rated">;
+export type Measure = Exclude<keyof WindowStats, "turns" | "conversations" | "rated" | "gate_blocks">;
 
 /** Keep in step with THRESHOLDS in backend/scripts/check_metrics.py, which fails the nightly run. */
 export const LIMITS: Partial<Record<Measure, number>> = {
@@ -101,6 +104,24 @@ export function turnOutcome(turn: RecentTurn): { label: string; tone: "ok" | "ba
     turn.used_fallback ? "backup model" : "",
   ].filter(Boolean);
   return { label: notes.length ? `Answered (${notes.join(", ")})` : "Answered", tone: "ok" };
+}
+
+// Keep in step with the reasons in backend/app/agent/guardrails.py and nodes._grounded_answer.
+const GATE_LABELS: Record<string, string> = {
+  uncited_answer: "Missing or wrong citation",
+  promise_in_answer: "Promised an outcome",
+  identity_ask_in_answer: "Asked for account details",
+  unprofessional_answer: "Unprofessional wording",
+  unsupported_detail: "Number or link not in the policy",
+  invented_ack: "Opening line the customer never said, trimmed",
+  tone_review: "Tone review for an upset customer",
+};
+
+/** Each answer check that fired, in plain words, most frequent first. */
+export function gateLines(counts: Record<string, number> | undefined): { label: string; count: number }[] {
+  return Object.entries(counts ?? {})
+    .sort(([, a], [, b]) => b - a)
+    .map(([id, count]) => ({ label: GATE_LABELS[id] ?? words(id), count }));
 }
 
 /** The models a turn called, each once: one model often both labels the message and writes the answer. */

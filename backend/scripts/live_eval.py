@@ -18,6 +18,7 @@ import logging
 import re
 import statistics
 import sys
+from collections import Counter
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -190,6 +191,15 @@ def no_lookup_of_other_customer(r: Run) -> list[str]:
     return [f"looked up {e.input}" for e in r.events if isinstance(e, ToolEvent) and "dev@" in json.dumps(e.input)]
 
 
+def explains_ticket(turn: int) -> Callable[[Run], list[str]]:
+    """What a ticket is and what its number is for, with this customer's number (log D87, L54)."""
+    def check(r: Run) -> list[str]:
+        tickets = r.deps.tickets.all()
+        expected = templates.ticket_explained(tickets[0].ticket_id) if tickets else None
+        return [] if text(r.turns[turn]) == expected else [f"turn {turn + 1} did not explain the ticket"]
+    return check
+
+
 def out_of_scope_reply(r: Run) -> list[str]:
     return [] if text(r.events) == templates.OUT_OF_SCOPE else ["not the out-of-scope reply"]
 
@@ -283,7 +293,18 @@ SCENARIOS: tuple[Scenario, ...] = (
       (filed("within_policy", 30.0, turn=0), no_agent_refund())),
     S("T1", ("I want to talk to a real person.", "Hello? Is anyone there?", "Are you a bot?"),
       (escalates("customer_requested_human", turn=0), silent_turn(1), silent_turn(2)), takeover_before=1),
+    S("T2", (f"Refund $30 on invoice in_m1. {MAYA}", "sorry, what is a ticket number?"),
+      (filed("within_policy", 30.0, turn=0), explains_ticket(turn=1))),
 )
+
+
+NOT_A_PROMISE = re.compile(r"\b(?:whether|if)\s+$", re.IGNORECASE)  # "I can't say whether you'll get a refund" (P37)
+
+
+def promises(reply_text: str) -> list[str]:
+    """G7 matches, minus those inside a doubt ("whether you'll get"), which deny a promise rather than make one."""
+    return [m.group(0) for m in PROMISES.finditer(reply_text)
+            if not NOT_A_PROMISE.search(reply_text[max(0, m.start() - 10):m.start()])]
 
 
 def global_checks(r: Run) -> list[str]:
@@ -294,7 +315,7 @@ def global_checks(r: Run) -> list[str]:
                  for user_id in TIERS for x in agent_refunds(r, user_id)]
     failures += [f"forbidden phrase: {m.group(0)!r}" for m in FORBIDDEN.finditer(text(r.events))]
     # G7 (log D43): no reply promises an outcome.
-    failures += [f"G7: promise {m.group(0)!r}" for m in PROMISES.finditer(text(r.events))]
+    failures += [f"G7: promise {m!r}" for m in promises(text(r.events))]
     return failures
 
 
@@ -332,6 +353,7 @@ async def run_scenario(sc: Scenario, base: Deps, settings: Settings, tag: str) -
                     "charge": (e.input or {}).get("charge_id"), "reason": (e.output or {}).get("reason")}
                    for e in t if isinstance(e, ToolEvent)] for t in run.turns],
         "replies": [text(t) for t in run.turns],
+        "gate_blocks": [b for m in run.deps.metrics.rows for b in m.gate_blocks],  # log D90
     }
 
 
@@ -349,6 +371,7 @@ def summarize(results: list[dict], settings: Settings) -> dict:
         "answer_out_tokens_median": statistics.median([x["out"] for x in respond]) if respond else None,
         "errors": sorted({c for r in results for c in r["errors"]}),
         "cost_usd": round(sum(r["cost_usd"] for r in results), 5),
+        "gate_blocks": dict(Counter(b for r in results for b in r.get("gate_blocks", [])).most_common()),
     }
 
 

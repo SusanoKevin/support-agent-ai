@@ -14,7 +14,7 @@ from typing import Literal, Protocol
 from pydantic import BaseModel, ValidationError
 
 from app.agent.chain import JSON_OBJECT, NimLLM
-from app.agent.llm import LLMError, LLMReply
+from app.agent.llm import LLMError, LLMReply, Usage
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +55,25 @@ class NimChecker:
         except (ValidationError, json.JSONDecodeError) as exc:
             raise LLMError("Checker returned invalid JSON", retryable=True, code="model_bad_output") from exc
         return LLMReply(verdict, usage)
+
+
+async def tone_check(checker: Checker, session_id: str, prompt: str, draft: str,
+                     timeout_s: float) -> tuple[bool, Usage | None]:
+    """Upset customers only (log D89, P36): wait for the verdict and block a condescending draft. Any other flag is
+    only logged, as in shadow mode, and a busy or slow checker lets the draft through: the code gates passed it."""
+    try:
+        reply = await asyncio.wait_for(checker.review(prompt, draft), timeout_s)
+    except LLMError as exc:
+        logger.warning("tone check failed session=%s code=%s", session_id, exc.code)
+        return False, None
+    except TimeoutError:
+        logger.warning("tone check failed session=%s code=timeout", session_id)
+        return False, None
+    verdict = reply.value
+    if not verdict.ok:
+        logger.warning("tone check flagged session=%s problem=%s reason=%s", session_id, verdict.problem,
+                       verdict.reason)
+    return verdict.problem == "condescending", reply.usage
 
 
 _pending: set[asyncio.Task] = set()  # held so running reviews are not garbage collected

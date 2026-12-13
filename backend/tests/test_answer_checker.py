@@ -115,15 +115,15 @@ async def test_the_checker_does_not_delay_the_reply():
     await checker.cancel_pending()
 
 
-def test_wiring_ultra_backup_and_bolt_checker():
+def test_wiring_ultra_backup_and_super_vl_checker():  # bolt degraded at NVIDIA, Super VL scored best (log D92)
     from app.main import build_checker, build_llm
     settings = Settings(_env_file=None, gemini_api_key="g", nvidia_api_key="nvapi-x")
     assert build_llm(settings)._providers[1]._model == "nvidia/nemotron-3-ultra-550b-a55b"
-    assert build_checker(settings)._nim._model == "nvidia/nemotron-3.5-bolt-e4b"
+    assert build_checker(settings)._nim._model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
     assert build_checker(Settings(_env_file=None, gemini_api_key="g", nvidia_api_key="")) is None
     assert build_checker(Settings(_env_file=None, nvidia_api_key="nvapi-x", nim_checker_model="")) is None
 
 
 def test_both_nim_models_have_a_price_entry():
     from app.agent.pricing import PRICES_USD_PER_M
-    assert {"nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-bolt-e4b"} <= set(PRICES_USD_PER_M)
+    assert {"nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-super-vl-120b-a12b"} <= set(PRICES_USD_PER_M)

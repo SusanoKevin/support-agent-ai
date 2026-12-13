@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { barHeights, dayLabel, formatRate, judge, modelsLabel, nightlyHeadline, turnOutcome, type DayStats, type RecentTurn } from "../status";
+import { barHeights, dayLabel, formatRate, gateLines, judge, modelsLabel, nightlyHeadline, turnOutcome, type DayStats, type RecentTurn } from "../status";
 
 const day = (iso: string, turns: number, p95: number | null = null): DayStats => ({
   day: iso, turns, p95_latency_ms: p95, escalations: 0,
@@ -81,5 +81,20 @@ describe("modelsLabel", () => {
     expect(modelsLabel(["gemini-3.5-flash-lite", "gemini-3.5-flash-lite"])).toBe("gemini-3.5-flash-lite");
     expect(modelsLabel(["gemini-3.5-flash-lite", "gemini-3.8-flash"])).toBe("gemini-3.5-flash-lite, gemini-3.8-flash");
     expect(modelsLabel([])).toBe("none (fixed reply)");
+  });
+});
+
+describe("gateLines (log D90)", () => {
+  it("names each answer check in plain words, most frequent first, and keeps unknown ids readable", () => {
+    expect(gateLines({ tone_review: 1, promise_in_answer: 3, new_gate: 2 })).toEqual([
+      { label: "Promised an outcome", count: 3 },
+      { label: "new gate", count: 2 },
+      { label: "Tone review for an upset customer", count: 1 },
+    ]);
+  });
+
+  it("is empty when no check fired, or when an older server sends no counts", () => {
+    expect(gateLines({})).toEqual([]);
+    expect(gateLines(undefined)).toEqual([]);
   });
 });

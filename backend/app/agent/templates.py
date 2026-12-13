@@ -223,6 +223,13 @@ def awaiting_human(ticket_id: str | None) -> str:
             "I'm happy to help with anything else in the meantime.")
 
 
+def ticket_explained(ticket_id: str | None) -> str:
+    """"What is a ticket number?" while one is open (log D87, L54): what a ticket is and what the number is for."""
+    return (f"A ticket is a request that a person on our support team looks at. Yours is ticket {ticket_id}. "
+            "The number is its reference, so you don't need to do anything with it. A person replies right here "
+            "in this chat, and if you contact us again you can quote the number so they find your request quickly.")
+
+
 def person_already_assigned(ticket_id: str | None) -> str:
     """Asking for a person while a ticket is open: say where the person will answer instead of repeating
     awaiting_human, which read as the bot ignoring the request."""

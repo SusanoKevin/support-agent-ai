@@ -47,6 +47,9 @@ QUESTION_WORDS = frozenset({"can", "could", "would", "will", "did", "do", "does"
 MIN_STATEMENT_WORDS = 6  # a longer message labelled small talk is usually a problem described, not chit-chat
 APOLOGY = re.compile(r"\b(sorry|apologi[sz]e|not good with)", re.IGNORECASE)
 PHONE = re.compile(r"\b(phone|telephone|ring me|ring you|call me|call you|give me a call|they call)\b", re.IGNORECASE)
+TICKET_MEANING = re.compile(  # asks what a ticket is, not how one is going ("what's happening with my ticket")
+    r"\bwhat(?:['’]s|\s+is|\s+does|\s+do)\s+(?:(?:a|an|the|my|this|that)\s+)?ticket"
+    r"(?:\s+(?:number|no\.?|id|reference))?(?:\s+(?:mean|do|for))?\s*[?.!]*\s*$", re.IGNORECASE)
 IDENTITY_QUESTION = re.compile(r"\b(pin|last (?:4|four)|digits?|which card|what card|card number|what do you mean)\b",
                                re.IGNORECASE)
 # Replies that mean the agent is waiting for identity details.
@@ -78,6 +81,7 @@ class Step:
     state: AgentState
     events: tuple[Event, ...] = ()
     usage: tuple[Usage, ...] = ()  # one entry per model call this step made
+    gate_blocks: tuple[str, ...] = ()  # drafts an answer check sent back or trimmed (log D90)
 
 
 def _to(state: AgentState, node: Node, **changes: Any) -> AgentState:
@@ -180,6 +184,9 @@ def _route(state: AgentState, deps: Deps) -> AgentState:
     # "Do you mean my PIN?" while waiting for the details: explain, never file a ticket for it (log D61).
     if state.open_question in IDENTITY_ASKS and not (c.email or c.last4) and IDENTITY_QUESTION.search(message):
         return _reply(state, templates.IDENTITY_HELP, asked=templates.IDENTITY_HELP)
+    # "What is a ticket number?" while one is open: explain it, whatever the label (log D87, L54).
+    if state.mode == "awaiting_human" and state.open_ticket_id and TICKET_MEANING.search(message):
+        return _reply(state, templates.ticket_explained(state.open_ticket_id), small_talk=True)
     if PHONE.search(message) and (intent in {"other", "policy_question"}
                                   or (intent == "wants_human" and state.mode == "awaiting_human")):
         if state.mode == "awaiting_human":
@@ -683,11 +690,13 @@ def token_events(text: str) -> tuple[TokenEvent, ...]:
     return tuple(TokenEvent(text=g + (" " if i < len(groups) - 1 else "")) for i, g in enumerate(groups))
 
 
-async def _grounded_answer(state: AgentState, deps: Deps) -> tuple[str | None, str, tuple[Usage, ...]]:
+async def _grounded_answer(state: AgentState,
+                           deps: Deps) -> tuple[str | None, str, tuple[Usage, ...], tuple[str, ...]]:
     """Buffer the whole answer, check citations, promises, identity asks (log D75) and tone (log D79), regenerate once. Nothing unchecked reaches
     the customer.
 
-    Returns the answer (None if both drafts failed a gate), the last gate's reason, and every call's usage."""
+    Returns the answer (None if both drafts failed a gate), the last gate's reason, every call's usage, and one
+    reason per draft a check sent back or trimmed, for monitoring (log D90)."""
     a = state.account
     account = {"name": a.name, "tier": a.tier, "contract_status": a.contract_status} if a else None
     excerpts = "\n".join(f"[{c.chunk_id}] {c.heading}: {c.text}" for c in state.chunks)
@@ -696,6 +705,7 @@ async def _grounded_answer(state: AgentState, deps: Deps) -> tuple[str | None, s
     given = templates.answer_prompt(state.user_message, recent_turns(state), account, facts, excerpts, upset=upset)
     prompt = pii.mask(given)
     usage: tuple[Usage, ...] = ()
+    blocks: tuple[str, ...] = ()
     reason = "uncited_answer"
     for _ in range(2):
         reply = await deps.llm.generate(templates.RESPOND_SYSTEM, prompt.text)
@@ -707,12 +717,24 @@ async def _grounded_answer(state: AgentState, deps: Deps) -> tuple[str | None, s
         gate = tone_gate(answer) if gate.passed else gate
         gate = detail_gate(answer, given) if gate.passed else gate  # nothing the model was not given (log D85)
         if gate.passed:
-            answer = drop_invented_ack(answer, state.user_message)
+            trimmed = drop_invented_ack(answer, state.user_message)
+            blocks = (*blocks, "invented_ack") if trimmed != answer else blocks
+            answer = trimmed
+            if deps.checker is not None and upset:  # an upset customer: the tone verdict is awaited (log D89)
+                blocked, used = await checker.tone_check(deps.checker, state.session_id, prompt.text,
+                                                         pii.mask(answer, prompt.values).text,
+                                                         deps.settings.tone_review_timeout_s)
+                usage = (*usage, used) if used else usage
+                if not blocked:
+                    return answer, "ok", usage, blocks
+                reason, blocks = "unprofessional_answer", (*blocks, "tone_review")
+                continue
             if deps.checker is not None:  # records a verdict only; never waits or changes the answer (log D86)
                 checker.shadow(deps.checker, state.session_id, prompt.text, pii.mask(answer, prompt.values).text)
-            return answer, "ok", usage
+            return answer, "ok", usage, blocks
         reason = gate.reason if grounded.passed else "uncited_answer"
-    return None, reason, usage
+        blocks = (*blocks, reason)
+    return None, reason, usage, blocks
 
 
 # Replies that may repeat without meaning the customer is stuck: small talk, and "try again later" errors.
@@ -812,18 +834,18 @@ async def respond(state: AgentState, deps: Deps) -> Step:
         calmed = state.calmed or text != _with_card_notice(state, worded)
         return Step(_to(state, Node.END, reply=text, open_question=question, calmed=calmed), token_events(text),
                     usage=usage)
-    text, reason, usage = await _grounded_answer(state, deps)
+    text, reason, usage, blocks = await _grounded_answer(state, deps)
     if text is None and state.intent in ACCOUNT_INTENTS:  # a money question: say who decides, no ticket (log D65)
         text = _with_card_notice(state, templates.REFUND_DECIDED_BY_PERSON)
         return Step(_to(state, Node.END, reply=text, open_question=templates.REFUND_DECIDED_BY_PERSON),
-                    token_events(text), usage=usage)
+                    token_events(text), usage=usage, gate_blocks=blocks)
     if text is None:
-        return Step(_escalate(state, reason), usage=usage)
+        return Step(_escalate(state, reason), usage=usage, gate_blocks=blocks)
     calm = _calmed(state, text)  # the model's own acknowledgement counts; a dropped one gets the calm line (D84)
     calmed = state.calmed or calm != text
     text = _with_card_notice(state, calm)
     return Step(_to(state, Node.END, reply=text, last_reply=None, reply_repeats=0, open_question=None,
-                    cited=_cited(text, state.chunks), calmed=calmed), token_events(text), usage)
+                    cited=_cited(text, state.chunks), calmed=calmed), token_events(text), usage, blocks)
 
 
 def _cited(answer: str, chunks: tuple[Chunk, ...]) -> tuple[tuple[str, str], ...]:

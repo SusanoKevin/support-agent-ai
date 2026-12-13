@@ -34,6 +34,9 @@ create table if not exists turn_metrics (
 
 create index if not exists turn_metrics_at on turn_metrics (at);
 
+-- Which answer checks sent a draft back on this turn, one reason per draft (log D90). Reasons only, no text.
+alter table turn_metrics add column if not exists gate_blocks text[] not null default '{}';
+
 alter table turn_metrics enable row level security;
 
 -- The last 24 hours in one row; scripts/check_metrics.py judges it nightly. security_invoker keeps the

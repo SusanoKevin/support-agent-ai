@@ -22,7 +22,9 @@ NIM_URL = "https://integrate.api.nvidia.com/v1"
 NIM_MAX_TOKENS = 1024
 THINK = re.compile(r"<think>.*?</think>", re.DOTALL)  # some open models write their reasoning inline
 JSON_OBJECT = re.compile(r"\{.*\}", re.DOTALL)
-# NIM has no response schema setting, so the classifier is told the shape and the reply is validated.
+LABEL_SCHEMA = Classification.model_json_schema()
+# The classifier is also told the shape in words, and the reply is still validated: the schema setting is honoured
+# by the models tried so far (log D88), but a model that ignores it should fail as bad output, not crash.
 SCHEMA_HINT = (
     "\nReply with one JSON object only, no other text, with these keys: intent (one of "
     + ", ".join(Classification.model_fields["intent"].annotation.__args__)
@@ -41,11 +43,14 @@ class NimLLM:
         self._model = model
         self._timeout_s = timeout_s
 
-    async def _chat(self, system: str, prompt: str, temperature: float) -> tuple[str, Usage]:
+    async def _chat(self, system: str, prompt: str, temperature: float,
+                    schema: dict | None = None) -> tuple[str, Usage]:
         # Reasoning off: the large Nemotron models otherwise spend the whole allowance thinking (log D86).
         body = {"model": self._model, "temperature": temperature, "max_tokens": NIM_MAX_TOKENS,
                 "chat_template_kwargs": {"enable_thinking": False},
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+        if schema is not None:  # structured output: the reply must match the schema (log D88, P35)
+            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}}
         try:
             response = await self._client.post("/chat/completions", json=body)
         except httpx.TimeoutException as exc:  # first: timeouts are TransportErrors
@@ -64,7 +69,7 @@ class NimLLM:
 
     async def classify(self, message: str, recent_turns: str) -> LLMReply[Classification]:
         prompt = f"Recent turns:\n{recent_turns or '(none)'}\n\nLatest customer message:\n{message}"
-        text, usage = await self._chat(CLASSIFY_SYSTEM + SCHEMA_HINT, prompt, 0.0)
+        text, usage = await self._chat(CLASSIFY_SYSTEM + SCHEMA_HINT, prompt, 0.0, LABEL_SCHEMA)
         match = JSON_OBJECT.search(text)
         try:
             label = Classification.model_validate(json.loads(match.group(0) if match else "{}"))

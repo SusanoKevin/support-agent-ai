@@ -6,6 +6,7 @@ judges it every night. The status page reads `build_report`, which never include
 """
 
 import math
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -32,6 +33,8 @@ class TurnMetric:
     escalation_reason: str | None
     error_code: str | None
     cost_usd: float
+    # One reason per draft an answer check sent back or trimmed (log D90, P38): which gates fire, and how often.
+    gate_blocks: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -101,14 +104,14 @@ class InMemoryMetrics:
 
 INSERT = """
 insert into turn_metrics (at, workspace_id, session_id, latency_ms, models, used_fallback, redrafts,
-                          escalation_reason, error_code, cost_usd)
-values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                          escalation_reason, error_code, cost_usd, gate_blocks)
+values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 """
 
 
 RECENT = """
 select at, workspace_id, session_id, latency_ms, models, used_fallback, redrafts, escalation_reason, error_code,
-       cost_usd
+       cost_usd, gate_blocks
 from turn_metrics where at > %s order by at desc limit %s
 """
 INSERT_CHECK = """
@@ -136,7 +139,8 @@ class PgMetrics:
         async with self._pool.connection() as conn:
             cursor = await conn.cursor(row_factory=dict_row).execute(RECENT, (since, MAX_ROWS))
             rows = await cursor.fetchall()
-        return [TurnMetric(**{**r, "models": tuple(r["models"])}) for r in rows]
+        return [TurnMetric(**{**r, "models": tuple(r["models"]), "gate_blocks": tuple(r["gate_blocks"])})
+                for r in rows]
 
     async def record_check(self, check: NightlyCheck) -> None:
         async with self._pool.connection() as conn:
@@ -154,6 +158,7 @@ class PgMetrics:
             await conn.execute(INSERT, (
                 metric.at, metric.workspace_id, metric.session_id, metric.latency_ms, list(metric.models),
                 metric.used_fallback, metric.redrafts, metric.escalation_reason, metric.error_code, metric.cost_usd,
+                list(metric.gate_blocks),
             ))
 
     async def record_feedback(self, feedback: Feedback) -> None:
@@ -185,6 +190,7 @@ class WindowStats(BaseModel):
     resolution_rate: float | None = None  # no handoff to a person and not rated "no"
     rated: int = 0
     helpful_rate: float | None = None  # "yes" share of rated conversations
+    gate_blocks: dict[str, int] = {}  # drafts each answer check sent back (log D90)
 
 
 class DayStats(BaseModel):
@@ -208,6 +214,7 @@ class RecentTurn(BaseModel):
     redrafts: int
     escalation_reason: str | None
     error_code: str | None
+    gate_blocks: list[str] = []
 
 
 class StatusReport(BaseModel):
@@ -231,6 +238,11 @@ def p95(values: Sequence[float]) -> float | None:
     return round(ordered[low] + (ordered[high] - ordered[low]) * (rank - low), 1)
 
 
+def gate_counts(rows: Sequence[TurnMetric]) -> dict[str, int]:
+    """How many drafts each answer check sent back, most frequent first (log D90)."""
+    return dict(Counter(b for r in rows for b in r.gate_blocks).most_common())
+
+
 def _window(rows: Sequence[TurnMetric], feedback: Sequence[Feedback] = ()) -> WindowStats:
     def rate(flags: list[bool]) -> float | None:
         return sum(flags) / len(flags) if flags else None
@@ -250,6 +262,7 @@ def _window(rows: Sequence[TurnMetric], feedback: Sequence[Feedback] = ()) -> Wi
         conversations=len(sessions),
         resolution_rate=rate([s not in handed_off | unhelpful for s in sessions]),
         rated=len(latest), helpful_rate=rate([f.resolved for f in latest.values()]),
+        gate_blocks=gate_counts(rows),
     )
 
 
@@ -268,7 +281,8 @@ def build_report(rows: Sequence[TurnMetric], check: NightlyCheck | None, now: da
                              escalations=sum(r.escalation_reason is not None for r in those)))
     newest = sorted(week, key=lambda r: r.at, reverse=True)[:RECENT_TURNS]
     recent = [RecentTurn(at=r.at, latency_ms=r.latency_ms, models=list(r.models), used_fallback=r.used_fallback,
-                         redrafts=r.redrafts, escalation_reason=r.escalation_reason, error_code=r.error_code)
+                         redrafts=r.redrafts, escalation_reason=r.escalation_reason, error_code=r.error_code,
+                         gate_blocks=list(r.gate_blocks))
               for r in newest]
     return StatusReport(generated_at=now, last_24h=_window(day, rated_day),
                         last_7d=_window(week, rated_week), days=days, recent=recent,

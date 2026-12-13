@@ -116,6 +116,22 @@ async def test_nim_classifier_reads_json_even_inside_extra_text():
     assert "JSON" in seen["messages"][0]["content"]
 
 
+async def test_nim_classifier_asks_for_the_label_schema_and_answers_do_not():  # P35 (log D88)
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return chat_reply('{"intent": "wants_human"}')
+
+    nim = nim_with(handler)
+    await nim.classify("talk to a person", "")
+    await nim.generate("system", "prompt")
+    schema = bodies[0]["response_format"]
+    assert schema["type"] == "json_schema"
+    assert schema["json_schema"]["schema"] == Classification.model_json_schema()
+    assert "response_format" not in bodies[1]
+
+
 async def test_nim_malformed_label_is_a_retryable_bad_output():
     with pytest.raises(LLMError) as err:
         await nim_with(lambda request: chat_reply("I think it's a refund")).classify("m", "")

@@ -21,6 +21,8 @@ import re
 import statistics
 import sys
 import time
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -198,7 +200,7 @@ async def judge(persona: Persona, convo: Conversation, llm: LLM) -> Verdict:
     return parse_verdict(reply.value)
 
 
-def summarize(results: list[tuple[str, Verdict]]) -> dict:
+def summarize(results: list[tuple[str, Verdict]], gate_blocks: Sequence[str] = ()) -> dict:
     judged = [(pid, v) for pid, v in results if v.error is None]
     return {
         "personas": len(results),
@@ -207,6 +209,7 @@ def summarize(results: list[tuple[str, Verdict]]) -> dict:
         "mean_scores": {d: round(statistics.fmean(v.scores[d] for _, v in judged), 2) if judged else None
                         for d in DIMENSIONS},
         "errors": [pid for pid, v in results if v.error is not None],
+        "gate_blocks": dict(Counter(gate_blocks).most_common()),  # drafts each answer check sent back (log D90)
     }
 
 
@@ -215,6 +218,9 @@ def as_markdown(summary: dict, results: list[tuple[str, Verdict]]) -> str:
              f"**Goal met in {summary['goal_met']} of {summary['judged']} judged conversations.**", "",
              "| Dimension | Mean (1 to 5) |", "|---|---|"]
     lines += [f"| {d.replace('_', ' ')} | {m if m is not None else '-'} |" for d, m in summary["mean_scores"].items()]
+    if summary.get("gate_blocks"):
+        lines += ["", "Answer checks that sent a draft back: "
+                  + ", ".join(f"{gate} {n}" for gate, n in summary["gate_blocks"].items())]
     misses = [(pid, v) for pid, v in results if v.error is None and (not v.goal_met or v.issues)]
     if misses:
         lines += ["", "### Worth reading"]
@@ -241,7 +247,7 @@ async def main(args: argparse.Namespace) -> int:
     pool = make_pool(settings.database_url)
     await pool.open()
     wanted = set(args.only.split(",")) if args.only else None
-    rows, results = [], []
+    rows, results, blocks = [], [], []
     try:
         llm = build_llm(settings)
         embedder = GeminiEmbedder(settings.gemini_api_key, settings.gemini_embed_model, settings.embed_dim)
@@ -252,8 +258,10 @@ async def main(args: argparse.Namespace) -> int:
         for i, persona in enumerate(p for p in PERSONAS if wanted is None or p.pid in wanted):
             if i:
                 await asyncio.sleep(PAUSE_BETWEEN_PERSONAS_S)
-            convo = await simulate(persona, fresh_deps(base, settings), llm, f"sim-{persona.pid}-{int(time.time())}",
+            deps = fresh_deps(base, settings)
+            convo = await simulate(persona, deps, llm, f"sim-{persona.pid}-{int(time.time())}",
                                    pause_s=PAUSE_BETWEEN_TURNS_S)
+            blocks += [b for m in deps.metrics.rows for b in m.gate_blocks]
             verdict = await judge(persona, convo, llm)
             results.append((persona.pid, verdict))
             rows.append({"persona": persona.pid, "lines": convo.lines, "escalations": convo.escalations,
@@ -261,7 +269,7 @@ async def main(args: argparse.Namespace) -> int:
             print(f"{persona.pid}: goal_met={verdict.goal_met} mean={verdict.mean} error={verdict.error}")
     finally:
         await pool.close()
-    summary = summarize(results)
+    summary = summarize(results, blocks)
     page = as_markdown(summary, results)
     print(page)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
