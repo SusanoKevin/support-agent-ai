@@ -22,7 +22,7 @@ MISMATCH = templates.identity_not_verified(2)
     "Happy to help. I'll just need your account email and the last four digits of the card you pay with.",
 ])
 def test_gate_passes_a_faithful_rewording(reworded):
-    assert reword_gate(templates.ASK_IDENTITY, reworded).passed
+    assert reword_gate(templates.IDENTITY_REQUEST, reworded).passed
 
 
 def test_gate_keeps_the_tries_left_count_in_digits_or_words():
@@ -44,7 +44,7 @@ def test_gate_keeps_the_tries_left_count_in_digits_or_words():
     "Please send your email and the last 4 digits of your card. " * 8,                 # far too long
 ])
 def test_gate_rejects_rewordings_that_add_or_claim_anything(reworded):
-    assert not reword_gate(templates.ASK_IDENTITY, reworded).passed
+    assert not reword_gate(templates.IDENTITY_REQUEST, reworded).passed
 
 
 @pytest.mark.parametrize("reworded", [
@@ -66,14 +66,14 @@ FRIENDLY = "Of course. Could you send the email on your account and the last 4 d
 
 async def test_identity_ask_is_reworded_when_the_gate_passes():
     deps = with_rewording(make_deps(C("refund_request", amount_usd=30), answers=[FRIENDLY]))
-    assert text(await turn(deps, message="hi i need money back")) == FRIENDLY
+    assert text(await turn(deps, message="hi i need money back")) == f"{FRIENDLY} {templates.IDENTITY_OPTIONS}"  # log D108
 
 
 async def test_reword_prompt_has_the_fixed_reply_and_message_but_no_account_data():
     deps = with_rewording(make_deps(C("refund_request", amount_usd=30), answers=[FRIENDLY]))
     await turn(deps, message="hi i need money back")
     prompt = deps.llm.prompts[-1]
-    assert templates.ASK_IDENTITY in prompt and "hi i need money back" in prompt
+    assert templates.IDENTITY_REQUEST in prompt and "hi i need money back" in prompt
     assert "4242" not in prompt and "Maya" not in prompt
 
 

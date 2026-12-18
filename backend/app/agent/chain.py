@@ -30,7 +30,7 @@ SCHEMA_HINT = (
     + ", ".join(Classification.model_fields["intent"].annotation.__args__)
     + "), disputes_previous_answer (bool), email (string or null), last4 (string or null), "
     "amount_usd (number or null), charge_ref (string or null), search_query (string), pressure (bool), "
-    "abusive (bool), frustrated (bool), asks_ticket_status (bool)."
+    "abusive (bool), frustrated (bool), asks_ticket_status (bool), no_card (bool)."
 )
 
 

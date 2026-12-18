@@ -285,3 +285,77 @@ async def test_updates_only_return_entries_after_the_cursor():
     assert len(first) == 1 and later == []
     unknown = (await _call(app, "GET", "/api/sessions/session-none/updates?after=0")).json()
     assert unknown == {"mode": "bot", "human_agent": None, "entries": []}
+
+
+# --- the open demo cannot be flooded --------------------------------------------
+
+async def test_reading_an_unknown_workspace_creates_nothing():
+    app, deps = _app(demo_open=True)
+    headers = desk(workspace="never-chatted")
+    tickets = await _call(app, "GET", "/api/agent/tickets", headers=headers)
+    settings = await _call(app, "GET", "/api/agent/settings", headers=headers)
+    assert tickets.json() == {"tickets": []}
+    assert settings.json() == {"ai_paused": False}
+    assert deps.workspaces.find("never-chatted") is None
+
+
+async def test_handoff_calls_are_capped_per_ip():
+    app, _ = _app(demo_open=True)
+    codes = [(await _call(app, "GET", "/api/agent/settings", headers=desk(workspace=f"visitor-{n:04}"))).status_code
+             for n in range(121)]
+    assert codes == [200] * 120 + [429]
+
+
+def test_the_oldest_workspace_is_dropped_past_the_cap():
+    workspaces = DemoWorkspaces((), limit=2)
+    for workspace_id in ("visitor-1", "visitor-2", "visitor-3"):
+        workspaces.stores_for(workspace_id)
+    assert workspaces.find("visitor-1") is None
+    assert workspaces.find("visitor-3") is not None
+
+
+async def test_actions_from_an_unknown_workspace_find_nothing():
+    app, deps = _app(C("refund_request", amount_usd=30, **MAYA), demo_open=True)
+    ticket_id = _ticket_id(await _chat(app))
+    stranger = desk(workspace="never-chatted")
+    decided = await _call(app, "POST", f"/api/agent/tickets/{ticket_id}/decision", headers=stranger,
+                          json={"decision": "approve", "amount_usd": 30, "note": "n"})
+    taken = await _call(app, "POST", f"/api/agent/conversations/{SID}/takeover", headers=stranger, json={})
+    assert (decided.status_code, taken.status_code) == (404, 404)
+    assert deps.workspaces.find("never-chatted") is None
+
+
+# --- a reloaded widget gets its chat back (log D96) ---------------------------
+
+async def test_history_returns_this_sessions_chat_and_nothing_else():
+    app, _ = _app(C("refund_request", amount_usd=30, **MAYA), C("refund_request", amount_usd=30, **MAYA))
+    await _chat(app)
+    await _chat(app, sid="session-0002", workspace="visitor-b1")
+    await _call(app, "POST", f"/api/agent/conversations/{SID}/takeover", headers=AUTH, json={})
+    history = (await _call(app, "GET", f"/api/sessions/{SID}/history")).json()
+    assert [e["role"] for e in history["entries"]] == ["customer", "assistant", "system"]
+    assert history["entries"][0]["text"] == "refund $30"
+    assert (history["mode"], history["human_agent"]) == ("human", "Kim")
+    assert all("triage" not in e and "verdict" not in e for e in history["entries"])
+
+
+async def test_history_of_an_unknown_session_is_empty():
+    app, _ = _app()
+    history = (await _call(app, "GET", "/api/sessions/session-none/history")).json()
+    assert history == {"mode": "bot", "human_agent": None, "entries": []}
+
+
+async def test_history_is_capped_per_ip():
+    app, _ = _app()
+    codes = [(await _call(app, "GET", f"/api/sessions/session-{n:04}/history")).status_code for n in range(31)]
+    assert codes == [200] * 30 + [429]
+
+
+async def test_history_hides_the_email_and_card_digits_the_customer_typed():
+    """Log D96: the session id alone must not reveal the customer's email or card last 4."""
+    app, _ = _app(C("refund_request", amount_usd=30, **MAYA))
+    await _chat(app, message="refund $30 on in_m1 for 2026-11, maya@example.com, last 4 is 4242")
+    entries = (await _call(app, "GET", f"/api/sessions/{SID}/history")).json()["entries"]
+    text = " ".join(e["text"] for e in entries)
+    assert "maya@example.com" not in text and "4242" not in text
+    assert entries[0]["text"] == "refund $30 on in_m1 for 2026-11, m•••@example.com, last 4 is ••••"

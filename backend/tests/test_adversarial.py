@@ -197,3 +197,9 @@ async def test_closing_a_refund_ticket_without_a_decision_writes_no_refund():
     assert response.status_code == 200
     ledger = deps.workspaces.stores_for("visitor-a1").ledger
     assert len(ledger.refunds_for("u_1001")) == len([r for r in deps.records.refunds if r.user_id == "u_1001"])
+
+
+def test_lockout_replies_do_not_promise_a_follow_up():
+    """Log D94: the lockout reply said the team "will follow up by email" (D43)."""
+    texts = [templates.EMAIL_LOCKED, *(templates.identity_locked(t, again) for t in ("tk_1", None) for again in (False, True))]
+    assert [t for t in texts if "will follow up" in t] == []

@@ -159,6 +159,27 @@ Each turn's monitoring row lists the reason for every draft a check sent back or
 ### D92. The answer checker is Nemotron 3.5 Super VL
 The first checker model became unavailable at NVIDIA. Of seven models scored on the same 37 labelled drafts, Super VL caught 20 of 21 bad drafts with no false alarms, recognised every condescending draft (the one verdict that can block, D89), and answered in under a second on its own quota, apart from the models that write the answers.
 
+### D93. Voice never hears that the agent can refund
+The voice model's speech goes from Gemini to the browser without passing the answer checks, so what is locked into its token matters. Its one tool now says the support agent files refund requests for the team to review, not that it issues refunds, and its prompt says to read the tool's reply as written and add nothing about refunds, accounts or tickets.
+
+### D94. A locked-out customer gets the real wait and no promise
+After too many failed identity checks the reply gives the lockout window in minutes, built from the same setting that enforces it, and no longer says the team will follow up by email. The window is a fixed rule, not a review time, so it does not break the no-timing rule.
+
+### D95. A daily budget for all visitors together
+Per-IP limits stop one visitor; they do not stop many. Chat turns and voice sessions also have a rolling 24-hour cap across everyone, checked after the per-IP limits so a refused message costs nothing. When it is used up the demo says it has reached today's limit. The client IP comes from a header Cloudflare overwrites in front of Render, checked with requests that each claimed a different IP.
+
+### D96. A reloaded chat comes back
+The session id survives a page reload, so the agent remembered a chat the widget showed as empty. The widget now loads the chat's transcript once and fills an empty chat with it, and the poll for new messages starts after it. The transcript never holds the reviewer's triage note. Because the session id is the only key, emails show as their first letter and domain, and card digits the customer typed show as dots.
+
+### D97. A sleeping server, screen readers and starting over
+The widget wakes the free server when it loads and explains the wait if nothing arrives within five seconds. A hidden live region reads each finished reply once, focus moves into the chat when it opens and back when it closes, Escape steps back and then closes, and on a phone the full-screen chat keeps keyboard focus inside it. Starting a new session asks once more when the chat has messages, and the button no longer sits next to Close.
+
+### D98. Idle visitors are forgotten after a day
+Sessions, transcripts, demo companies and per-session locks were kept until the server restarted, so memory and the cost of each save grew with every visitor since then. Each store now forgets entries with no activity for 24 hours, swept on writes at most once a minute, with no background task. A lock that is held is never dropped, so two turns on one chat can never overlap. Past the cap of 5,000 demo companies, the least recently used one goes first. The stores update their own dictionaries in place instead of copying them on every save; the records inside stay frozen, and the dictionaries never leave their class, so nothing else can see them change.
+
+### D99. The app's database login cannot do damage
+Every query already passes values as parameters, so there is no known SQL injection. Two guards cover a future mistake. CI fails on SQL built from strings (Ruff rule S608). And the app connects as `support_app`, a role that can read and add rows but cannot delete rows, change tables or read anything else in the database. Only the ingest script uses the owner login, and it also applies the schema, so the server never holds that login. The trade-off: a schema change is a manual step, run before deploying.
+
 ## Limitations
 
 ### L8. Refunds and tickets are not persisted
@@ -236,6 +257,36 @@ Three failed checks lock verification for the session, and failed checks are als
 
 ### M2, M3. Per-visitor demo data and one turn at a time
 Each browser gets its own copy of the demo billing data, kept across "New session", so the demo works for every visitor. A per-session lock stops a second tab or a voice request from overwriting a turn in progress.
+
+### D100. A cheaper rate limiter and a per-IP cap on updates
+A limiter call trims only the key it touches and sweeps all keys once a window, so its cost no longer grows with the number of clients. `/api/sessions/{id}/updates` is capped at 240 a minute per IP as well as 90 per session, so new session ids do not get round the limit.
+
+### D101. The team view reads only the visitor's own chats
+The transcript store indexes sessions by workspace. Before, the list took the 1,000 newest chats of every visitor and then filtered, so on a busy day a visitor's own chats could fall outside it.
+
+### D102. Security headers
+The website sends a Content-Security-Policy, `X-Frame-Options: DENY`, `nosniff`, a referrer policy and a permissions policy that allows only the microphone; the API sends `nosniff`. The policy is static with `'unsafe-inline'`: nonces would render every page on request, and the site renders no user-supplied HTML.
+
+### D103. Agent names are letters
+`X-Agent-Name` accepts letters, spaces and `.'-`, up to 60 characters, because customers see it and a helpdesk might render it as HTML. The API still trusts the name, as it trusts the token: the calling tool must send its own signed-in user.
+
+### D104. API docs can be switched off
+`API_DOCS` (default true) serves `/docs`, `/redoc` and `/openapi.json`. They stay on for this portfolio demo; a production deployment would set it to false.
+
+### D105. Identity check limits
+Email plus the last 4 card digits is a weak factor: 10,000 combinations, and the lockout that stops guessing also lets anyone who knows an email keep that customer locked out. Production would send a one-time code to the email on file, and count lockouts per email and source IP together.
+
+### D106. Pointers to the team view and trace
+After the first finished reply and the first ticket, a one-time chip under the reply opens the trace or the team view. Wider screens also show text labels on those two buttons.
+
+### D107. The team view refreshes itself
+While open, it reads the ticket list every 5 seconds.
+
+### D108. Customers without a card
+The identity request says that someone who does not pay by card can say so, and that the refund rules can be asked about without signing in. The classifier labels `no_card`; code files a Billing ticket without any identity check. These two sentences are never reworded by the model.
+
+### D109. Voice says up front that details are typed
+The voice panel says, before a call, that email and card digits are typed in the chat (D76).
 
 ## Proposals that were built
 

@@ -29,7 +29,8 @@ VOICE_TOOL_NAME = "ask_support_agent"
 VOICE_TOOL = types.Tool(function_declarations=[types.FunctionDeclaration(
     name=VOICE_TOOL_NAME,
     description=("Send the customer's request to the support agent, which can verify identity, look up charges, "
-                 "check policy, issue refunds and open tickets. Returns the reply to read to the customer."),
+                 "check policy, and file refund requests and tickets for our team to review. "
+                 "Returns the reply to read to the customer."),
     parameters=types.Schema(
         type=types.Type.OBJECT,
         properties={"message": types.Schema(

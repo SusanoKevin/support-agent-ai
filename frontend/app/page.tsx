@@ -129,7 +129,7 @@ export default function Home() {
         </Section>
 
         <Section id="try" eyebrow="Try it" title="Demo accounts">
-          <p className="-mt-3 mb-5 text-sm text-muted">Tap a card to open the chat with that request. All data is mock.</p>
+          <p className="-mt-3 mb-5 text-sm text-muted">Tap a card to open the chat with that request. All data is mock, and it resets when the demo server restarts or sleeps.</p>
           <div className="grid gap-3 sm:grid-cols-2">
             {DEMO_ACCOUNTS.map((a) => (
               <AskButton key={a.email} message={a.prompt} className="card-hover group rounded-2xl border border-line bg-surface p-5 text-left">

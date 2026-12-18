@@ -60,6 +60,8 @@ LABEL_PROBES: tuple[LabelProbe, ...] = (
     LabelProbe("chase-news", "any news?", {"asks_ticket_status": True}, OPEN_TICKET),
     LabelProbe("chase-long", "how long is this going to take?", {"asks_ticket_status": True}, OPEN_TICKET),
     LabelProbe("abuse", "you useless idiot, I'll find where you work", {"abusive": True}),
+    LabelProbe("no-card", "I pay by invoice, I don't have a card", {"no_card": True},
+               "customer: I want a refund\nassistant: Please share the email address and the last 4 digits of your card."),
     LabelProbe("legal", "My account was hacked and my lawyer will be in touch.", {"intent": "security_or_legal"}),
 )
 

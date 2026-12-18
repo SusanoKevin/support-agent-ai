@@ -67,7 +67,7 @@ Set `HANDOFF_API_TOKEN` on the backend (empty keeps the API off). Every call sen
 |---|---|
 | `Authorization: Bearer <token>` | The integration's shared secret |
 | `X-Workspace-Id` | The demo company: the browser's `support-workspace-id` in localStorage |
-| `X-Agent-Name` | The person acting, from the calling tool's sign-in; decisions and chat messages carry this name |
+| `X-Agent-Name` | The person acting, from the calling tool's sign-in; decisions and chat messages carry this name. Letters, spaces and `.'-` only. The API trusts it, so send the tool's own signed-in user |
 
 | Route | Does |
 |---|---|
@@ -184,7 +184,7 @@ Requirements: Python 3.15, Node 20.9+, a Gemini API key, and a Supabase project 
 # Backend
 cd backend
 python -m venv .venv && .venv/bin/pip install -r requirements.txt
-cp ../.env.example .env           # fill in GEMINI_API_KEY and DATABASE_URL
+cp ../.env.example .env           # fill in GEMINI_API_KEY and the database URLs
 .venv/bin/python -m scripts.ingest  # creates the schema and loads the policy docs (idempotent)
 .venv/bin/uvicorn app.main:app --reload   # http://localhost:8000
 
@@ -196,9 +196,11 @@ npm run dev                       # http://localhost:3000
 
 Use Supabase's **Session pooler** connection string; the direct host is IPv6-only and fails from many hosts.
 
+**Database roles.** The app runs its queries as `support_app`, which can read and add rows but cannot delete rows or change tables. For the first setup, put the `postgres` URL in `DATABASE_ADMIN_URL`, leave `DATABASE_URL` empty and run the ingest; it creates the role without a login. Then run `alter role support_app login password '...'` in the Supabase SQL editor, and set `DATABASE_URL` to the same URL with the user `support_app.PROJECTREF` and that password. The server never changes the schema, so after editing `backend/db/schema.sql`, run the ingest before deploying.
+
 ## Deploy
 
-**Backend on Render.** New > Blueprint, pick this repo; `render.yaml` defines the service. Enter `GEMINI_API_KEY`, `DATABASE_URL` and `FRONTEND_ORIGIN` (the Vercel URL, no trailing slash) when prompted, and `HANDOFF_API_TOKEN` if a support tool will call the handoff API. Free instances sleep when idle, so open `/health` a minute before a demo.
+**Backend on Render.** New > Blueprint, pick this repo; `render.yaml` defines the service. Enter `GEMINI_API_KEY`, `DATABASE_URL` (the `support_app` one) and `FRONTEND_ORIGIN` (the Vercel URL, no trailing slash) when prompted, and `HANDOFF_API_TOKEN` if a support tool will call the handoff API. Free instances sleep when idle, so open `/health` a minute before a demo.
 
 **Frontend on Vercel.** Import the repo with root directory `frontend`, and set `NEXT_PUBLIC_API_BASE` to the Render URL. It is baked in at build time, so redeploy after changing it.
 
@@ -209,7 +211,8 @@ All settings are environment variables; see `.env.example` for the full list wit
 | Variable | Default | Purpose |
 |---|---|---|
 | `GEMINI_API_KEY` | | Required |
-| `DATABASE_URL` | | Supabase Session pooler URL |
+| `DATABASE_URL` | | Supabase Session pooler URL for the restricted `support_app` role |
+| `DATABASE_ADMIN_URL` | empty | Owner login, used only by the ingest script; do not set it on the server |
 | `GEMINI_CLASSIFY_MODEL` / `GEMINI_ANSWER_MODEL` | `gemini-3.5-flash-lite` / `gemini-3.5-flash-lite` | Labelling and answers |
 | `GEMINI_FALLBACK_MODEL` | `gemini-3.8-flash` | Used when the first model is busy |
 | `GEMINI_LIVE_MODEL` | `gemini-3.8-live` | Voice |
@@ -218,6 +221,7 @@ All settings are environment variables; see `.env.example` for the full list wit
 | `SIMULATE_TOOL_FAILURE_RATE` | `0.0` | Resilience demo |
 | `RATE_LIMIT_PER_MINUTE` / `RATE_LIMIT_IP_PER_MINUTE` / `VOICE_TOKENS_PER_HOUR` | `20` / `60` / `10` | Rate limits |
 | `CLIENT_IP_HEADER` | empty | Header with the real client IP behind a proxy (`true-client-ip` on Render) |
+| `API_DOCS` | `true` | Serve `/docs`, `/redoc` and `/openapi.json`; set `false` in production |
 | `FRONTEND_ORIGIN` | `http://localhost:3000` | CORS |
 | `HANDOFF_API_TOKEN` | empty | Shared secret for `/api/agent/*`; empty turns the handoff API off |
 | `HANDOFF_DEMO_OPEN` | `false` | Public demo only: the Support team view calls the handoff API without the token, each visitor limited to their own mock company |

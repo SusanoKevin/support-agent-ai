@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyEvent, applyUpdates, initialConversation, sessionTotals, startTurn } from "../conversation";
+import { applyEvent, applyHistory, applyUpdates, failTurn, initialConversation, markSlow, sessionTotals, startTurn, type SessionHistory, type UpdateEntry } from "../conversation";
 import type { AgentEvent } from "../events";
 
 function run(events: AgentEvent[], message = "Refund please") {
@@ -114,5 +114,72 @@ describe("human agent updates (log D41)", () => {
       { event: "done", data: { session_id: "s" } },
     ]);
     expect(state.messages.map((m) => m.role)).toEqual(["user", "assistant"]);
+  });
+});
+
+describe("applyHistory (a reloaded widget gets its chat back)", () => {
+  const history: SessionHistory = {
+    mode: "human",
+    human_agent: "Kim",
+    entries: [
+      { seq: 1, role: "customer", text: "refund $30", author: null, at: "2026-12-15T10:00:00Z" },
+      { seq: 2, role: "assistant", text: "Filed [refunds:1:0]", author: null, at: "2026-12-15T10:00:02Z" },
+      { seq: 3, role: "system", text: "Kim joined", author: null, at: "2026-12-15T10:01:00Z" },
+      { seq: 4, role: "human_agent", text: "Hi, Kim here", author: "Kim", at: "2026-12-15T10:01:10Z" },
+    ],
+  };
+
+  it("rebuilds the messages the customer saw, in order", () => {
+    const state = applyHistory(initialConversation(), history);
+    expect(state.messages.map((m) => [m.role, m.text])).toEqual([
+      ["user", "refund $30"],
+      ["assistant", "Filed [refunds:1:0]"],
+      ["system", "Kim joined"],
+      ["human_agent", "Hi, Kim here"],
+    ]);
+    expect(state.messages[3].author).toBe("Kim");
+    expect([state.mode, state.humanAgent]).toEqual(["human", "Kim"]);
+  });
+
+  it("moves the updates cursor so the poll does not repeat them", () => {
+    const state = applyHistory(initialConversation(), history);
+    const polled = applyUpdates(state, { mode: "human", human_agent: "Kim", entries: [history.entries[3] as UpdateEntry] });
+    expect(state.updatesCursor).toBe(4);
+    expect(polled.messages).toHaveLength(4);
+  });
+
+  it("leaves a chat that already started alone", () => {
+    const started = startTurn(initialConversation(), "Hi");
+    expect(applyHistory(started, history)).toBe(started);
+  });
+
+  it("keeps message ids apart from the next live turn", () => {
+    const state = startTurn(applyHistory(initialConversation(), history), "And another thing");
+    const ids = state.messages.map((m) => m.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+});
+
+describe("markSlow (a sleeping free server, log D97)", () => {
+  it("flags a turn that has heard nothing yet", () => {
+    expect(markSlow(startTurn(initialConversation(), "Hi")).slow).toBe(true);
+  });
+
+  it("clears the flag on the first event", () => {
+    const slow = markSlow(startTurn(initialConversation(), "Hi"));
+    const status: AgentEvent = { event: "status", data: { step: "classify_intent", state: "started", label: "Reading" } };
+    expect(applyEvent(slow, status).slow).toBe(false);
+  });
+
+  it("does not flag a turn that already has progress, or no turn at all", () => {
+    const status: AgentEvent = { event: "status", data: { step: "classify_intent", state: "started", label: "Reading" } };
+    const started = applyEvent(startTurn(initialConversation(), "Hi"), status);
+    expect(markSlow(started).slow).toBe(false);
+    expect(markSlow(initialConversation()).slow).toBe(false);
+  });
+
+  it("clears the flag when the turn fails", () => {
+    const slow = markSlow(startTurn(initialConversation(), "Hi"));
+    expect(failTurn(slow, { code: "network", message: "x", retryable: true }).slow).toBe(false);
   });
 });

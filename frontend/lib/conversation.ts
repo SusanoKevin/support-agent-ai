@@ -10,6 +10,9 @@ export type Channel = "chat" | "voice";
 /** bot: the AI answers. awaiting_human: a ticket is open. human: a person has taken over (log D41). */
 export type Mode = "bot" | "awaiting_human" | "human";
 
+/** A one-time pointer under a reply to a view a first-time visitor may miss (log D106). */
+export type Hint = "team" | "trace";
+
 export interface Message {
   id: string;
   /** human_agent and system messages come from the console through the updates poll, never from the AI. */
@@ -21,6 +24,7 @@ export interface Message {
   tools: ToolCall[];
   escalation: Escalation | null;
   error: TurnError | null;
+  hints: Hint[];
 }
 
 export interface TraceRow { step: string; latencyMs: number; model: string | null; tokensIn: number; tokensOut: number; costUsd: number }
@@ -34,19 +38,24 @@ export interface Conversation {
   mode: Mode;
   humanAgent: string | null;
   updatesCursor: number;
+  /** No event yet several seconds after sending: probably the free server waking up (log D97). */
+  slow: boolean;
+  hintsShown: Hint[];
 }
 
 export interface UpdateEntry { seq: number; role: "human_agent" | "system"; text: string; author: string | null; at: string }
 export interface SessionUpdate { mode: Mode; human_agent: string | null; entries: UpdateEntry[] }
+export interface HistoryEntry { seq: number; role: "customer" | "assistant" | "human_agent" | "system"; text: string; author: string | null; at: string }
+export interface SessionHistory { mode: Mode; human_agent: string | null; entries: HistoryEntry[] }
 
 export interface Totals { latencyMs: number; tokensIn: number; tokensOut: number; costUsd: number }
 
 export function initialConversation(): Conversation {
-  return { messages: [], turns: [], busy: false, lastPrompt: null, mode: "bot", humanAgent: null, updatesCursor: 0 };
+  return { messages: [], turns: [], busy: false, lastPrompt: null, mode: "bot", humanAgent: null, updatesCursor: 0, slow: false, hintsShown: [] };
 }
 
 function message(id: string, role: Message["role"], text: string, via: Channel): Message {
-  return { id, role, via, text, steps: [], tools: [], escalation: null, error: null };
+  return { id, role, via, text, steps: [], tools: [], escalation: null, error: null, hints: [] };
 }
 
 /** Voice turns run through the same agent, so they land in the same transcript and drawer (log D29). */
@@ -78,7 +87,8 @@ function upsertStep(steps: Step[], next: Step): Step[] {
   return index === -1 ? [...steps, next] : steps.map((s, i) => (i === index ? next : s));
 }
 
-export function applyEvent(state: Conversation, event: AgentEvent): Conversation {
+export function applyEvent(current: Conversation, event: AgentEvent): Conversation {
+  const state = current.slow ? { ...current, slow: false } : current;
   switch (event.event) {
     case "status":
       return updateReply(state, (m) => ({ ...m, steps: upsertStep(m.steps, event.data) }));
@@ -87,7 +97,7 @@ export function applyEvent(state: Conversation, event: AgentEvent): Conversation
     case "tool":
       return updateReply(state, (m) => ({ ...m, tools: [...m.tools, event.data] }));
     case "escalation":
-      return { ...updateReply(state, (m) => ({ ...m, escalation: event.data })), mode: "awaiting_human" };
+      return { ...addHint(updateReply(state, (m) => ({ ...m, escalation: event.data })), "team"), mode: "awaiting_human" };
     case "error":
       return updateReply(state, (m) => ({ ...m, error: event.data }));
     case "trace": {
@@ -97,8 +107,14 @@ export function applyEvent(state: Conversation, event: AgentEvent): Conversation
       });
     }
     case "done":
-      return { ...dropSilentReply(state), busy: false };
+      return { ...addHint(dropSilentReply(state), "trace"), busy: false };
   }
+}
+
+/** Puts the hint under the AI's latest reply, once per session. */
+function addHint(state: Conversation, hint: Hint): Conversation {
+  if (state.hintsShown.includes(hint) || state.messages[state.messages.length - 1]?.role !== "assistant") return state;
+  return { ...updateReply(state, (m) => ({ ...m, hints: [...m.hints, hint] })), hintsShown: [...state.hintsShown, hint] };
 }
 
 /** While a person has the chat the AI sends nothing, so its placeholder bubble goes (log D41). */
@@ -122,9 +138,33 @@ export function applyUpdates(state: Conversation, update: SessionUpdate): Conver
   };
 }
 
+const HISTORY_ROLES: Record<HistoryEntry["role"], Message["role"]> = {
+  customer: "user", assistant: "assistant", human_agent: "human_agent", system: "system",
+};
+
+/** Restores the chat after a reload. Only into an empty chat, so it never races a message already sent. */
+export function applyHistory(state: Conversation, history: SessionHistory): Conversation {
+  if (state.messages.length > 0 || history.entries.length === 0) return state;
+  return {
+    ...state,
+    messages: history.entries.map((e) => ({ ...message(`r${e.seq}`, HISTORY_ROLES[e.role], e.text, "chat"), author: e.author })),
+    mode: history.mode,
+    humanAgent: history.human_agent,
+    hintsShown: ["team", "trace"], // a returning visitor has seen the chat before
+    updatesCursor: history.entries.reduce((max, e) => Math.max(max, e.seq), state.updatesCursor),
+  };
+}
+
+/** Marks a turn that has heard nothing yet, so the widget can explain the wait. */
+export function markSlow(state: Conversation): Conversation {
+  const last = state.messages[state.messages.length - 1];
+  const isWaiting = state.busy && last?.role === "assistant" && !last.text && last.steps.length === 0;
+  return isWaiting ? { ...state, slow: true } : state;
+}
+
 /** Ends a turn the stream did not finish, for example when the network drops. */
 export function failTurn(state: Conversation, error: TurnError): Conversation {
-  return { ...updateReply(state, (m) => ({ ...m, error })), busy: false };
+  return { ...updateReply(state, (m) => ({ ...m, error })), busy: false, slow: false };
 }
 
 export function totals(rows: TraceRow[]): Totals {

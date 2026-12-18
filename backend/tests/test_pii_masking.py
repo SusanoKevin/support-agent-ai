@@ -3,7 +3,10 @@ code puts the real values back. The classifier copies a placeholder, so identity
 
 from dataclasses import replace
 
+import pytest
+
 from app.agent.llm import Classification, LLMReply
+from app.agent import pii
 from app.agent.pii import mask, restore
 from app.agent import templates
 from tests.test_orchestrator import DEV, FakeLLM, C, make_deps, text, turn
@@ -90,3 +93,17 @@ async def test_a_placeholder_the_customer_did_not_type_is_dropped():
     await turn(deps, message="dev@example.com 1881")
     events = await turn(deps, message="Will someone tell me if one of them is a mistake?")
     assert text(events) != templates.LINKED_TO_ANOTHER_ACCOUNT
+
+
+@pytest.mark.parametrize(("typed", "shown"), [
+    ("maya@example.com, last 4 is 4242", "m•••@example.com, last 4 is ••••"),
+    ("sorry, 1883", "sorry, ••••"),
+    ("refund $1450 on in_d1 for 2026-11", "refund $1450 on in_d1 for 2026-11"),
+    ("order 123456 and ticket tk_1a2b", "order 123456 and ticket tk_1a2b"),
+])
+def test_display_hides_emails_and_card_digits_but_keeps_amounts_dates_and_ids(typed, shown):
+    assert pii.for_display(typed, hide_digits=True) == shown
+
+
+def test_display_without_digit_hiding_keeps_numbers():
+    assert pii.for_display("Card ending 4242 for maya@example.com", hide_digits=False) == "Card ending 4242 for m•••@example.com"

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ChatRequestError, fetchVoiceToken, sendFeedback, streamChat } from "../api";
+import { ChatRequestError, fetchHistory, fetchVoiceToken, sendFeedback, streamChat } from "../api";
 import { failTurn, initialConversation, startTurn } from "../conversation";
 import type { AgentEvent } from "../events";
 
@@ -146,5 +146,26 @@ describe("sendFeedback", () => {
   it("reports a network failure as retryable", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
     await expect(sendFeedback("s-12345678", true)).rejects.toMatchObject({ retryable: true });
+  });
+});
+
+describe("fetchHistory", () => {
+  it("reads the session's chat and drops entries with a role it does not know", async () => {
+    const entries = [
+      { seq: 1, role: "customer", text: "hi", author: null, at: "2026-12-15T10:00:00Z" },
+      { seq: 2, role: "triage", text: "hidden", author: null, at: "2026-12-15T10:00:01Z" },
+    ];
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ mode: "bot", human_agent: null, entries }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const history = await fetchHistory("s-12345678");
+
+    expect(fetchMock.mock.calls[0][0]).toMatch(/\/api\/sessions\/s-12345678\/history$/);
+    expect(history.entries.map((e) => e.seq)).toEqual([1]);
+  });
+
+  it("throws on an error so the widget can keep its empty chat", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 429 })));
+    await expect(fetchHistory("s-12345678")).rejects.toBeInstanceOf(ChatRequestError);
   });
 });

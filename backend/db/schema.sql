@@ -14,7 +14,7 @@ create index if not exists chunks_embedding_hnsw
     on chunks using hnsw (embedding vector_cosine_ops);
 
 -- Block Supabase's public REST API from reading this table. The backend connects
--- as the postgres role, which bypasses RLS.
+-- as support_app, which has its own policy at the end of this file.
 alter table chunks enable row level security;
 
 -- One row per AI turn, for monitoring (log D62). No message text: timings, models, checks and cost only.
@@ -79,3 +79,26 @@ create table if not exists conversation_feedback (
 create index if not exists conversation_feedback_at on conversation_feedback (at);
 
 alter table conversation_feedback enable row level security;
+
+-- The role the running app connects as (log D99). It can read and add rows but cannot delete rows or change tables,
+-- so an injected query could not wipe or alter the database. Created without a login; see the README to give it one.
+do $$ begin
+    if not exists (select from pg_roles where rolname = 'support_app') then
+        create role support_app nologin;
+    end if;
+end $$;
+
+grant usage on schema public to support_app;
+grant select on chunks, turn_metrics_24h to support_app;
+grant select, insert on turn_metrics, eval_runs to support_app;
+grant select, insert, update on conversation_feedback to support_app;
+
+-- Row level security is on, so the role also needs a policy per table. The grants above limit what it can do.
+drop policy if exists support_app_access on chunks;
+create policy support_app_access on chunks to support_app using (true) with check (true);
+drop policy if exists support_app_access on turn_metrics;
+create policy support_app_access on turn_metrics to support_app using (true) with check (true);
+drop policy if exists support_app_access on eval_runs;
+create policy support_app_access on eval_runs to support_app using (true) with check (true);
+drop policy if exists support_app_access on conversation_feedback;
+create policy support_app_access on conversation_feedback to support_app using (true) with check (true);

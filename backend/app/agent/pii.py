@@ -45,3 +45,21 @@ def mask(text: str, values: Mapping[str, str] | None = None) -> Masked:
 def restore(text: str, values: Mapping[str, str]) -> str:
     """Real values back in place of placeholders, with or without the brackets the model may have dropped."""
     return PLACEHOLDER.sub(lambda m: values.get(f"[{m.group(1)}]", m.group(0)), text)
+
+
+# A standalone run of exactly 4 digits: a card's last 4. Not part of an amount ($1450), a date (2026-11), an id or a
+# longer number.
+CARD_LAST4 = re.compile(r"(?<![\w$.,/-])\d{4}(?![\w/-]|[.,]\d)")
+HIDDEN_DIGITS = "••••"
+
+
+def _hide_email(match: re.Match[str]) -> str:
+    local, domain = match.group().split("@", 1)
+    return f"{local[0]}•••@{domain}"
+
+
+def for_display(text: str, hide_digits: bool) -> str:
+    """Text shown again from the transcript to whoever holds the session id (log D96): emails keep their first
+    letter and domain so the customer still recognises them; card digits go when `hide_digits` is set."""
+    shown = EMAIL.sub(_hide_email, text)
+    return CARD_LAST4.sub(HIDDEN_DIGITS, shown) if hide_digits else shown

@@ -6,6 +6,7 @@ from dataclasses import replace
 from starlette.requests import Request
 
 from app.agent import templates
+from app.agent.state import EMAIL_FAILURE_WINDOW_S
 from app.config import Settings
 from app.main import client_ip, create_app
 from app.ratelimit import SlidingWindowLimiter
@@ -127,3 +128,35 @@ async def test_email_lock_is_by_email_not_by_session():
     other = await turn(deps, sid="session-guess-final")
     assert tools(other) == ["verify_account"]
     assert deps.sessions.get("session-guess-final").account is not None
+
+
+def test_lockout_message_names_the_real_wait_and_promises_nothing():
+    minutes = EMAIL_FAILURE_WINDOW_S // 60
+    assert f"try again in {minutes} minutes" in templates.EMAIL_LOCKED
+    assert "follow up" not in templates.EMAIL_LOCKED and "later" not in templates.EMAIL_LOCKED
+
+
+DAILY_LIMIT_TEXT = "The demo has reached today's limit. Please try again tomorrow."
+
+
+async def test_chat_stops_for_everyone_once_the_daily_budget_is_used():
+    app = _app(global_turns_per_day=2)
+    for n in (1, 2):
+        assert (await _post(app, "/api/chat", {"session_id": f"session-000{n}", "message": "hi"})).status_code == 200
+    over = await _post(app, "/api/chat", {"session_id": "session-0003", "message": "hi"})
+    assert over.status_code == 429
+    assert over.json()["detail"] == {"message": DAILY_LIMIT_TEXT, "retryable": False}
+
+
+async def test_a_turn_refused_per_ip_does_not_use_the_daily_budget():
+    app = _app(rate_limit_ip_per_minute=1, global_turns_per_day=1)
+    assert (await _post(app, "/api/chat", {"session_id": "session-0001", "message": "hi"})).status_code == 200
+    assert (await _post(app, "/api/chat", {"session_id": "session-0002", "message": "hi"})).json()["detail"]["retryable"]
+
+
+async def test_voice_tokens_stop_for_everyone_once_the_daily_budget_is_used():
+    app = _app(global_voice_tokens_per_day=1)
+    assert (await _post(app, "/api/voice/token", {"session_id": "session-0001"})).status_code == 200
+    over = await _post(app, "/api/voice/token", {"session_id": "session-0002"})
+    assert over.status_code == 429
+    assert over.json()["detail"]["message"] == DAILY_LIMIT_TEXT

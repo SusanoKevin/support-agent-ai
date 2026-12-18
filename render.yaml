@@ -14,7 +14,7 @@ services:
       # Secrets: entered in the Render dashboard on first deploy, never committed.
       - key: GEMINI_API_KEY
         sync: false
-      - key: DATABASE_URL
+      - key: DATABASE_URL  # the restricted support_app login, never the owner's
         sync: false
       # The Vercel production URL, exact, no trailing slash.
       - key: FRONTEND_ORIGIN

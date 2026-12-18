@@ -5,11 +5,14 @@ In-memory versions run the demo and the tests. Postgres versions replace them la
 behind the same protocols.
 """
 
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from types import MappingProxyType
 from typing import Any, Literal, Mapping, Protocol
 
+from app.expiry import IdleTracker
 from app.tools.billing import Refund
 
 Priority = Literal["low", "normal", "high"]
@@ -176,6 +179,9 @@ class WorkspaceSettings:
         self._ai_paused = paused
 
 
+MAX_WORKSPACES = 5_000
+
+
 @dataclass(frozen=True)
 class Workspace:
     """One visitor's demo company: its refund ledger, tickets and notices."""
@@ -195,15 +201,40 @@ class DemoWorkspaces:
     the caller's own workspace (log L46).
     """
 
-    def __init__(self, seed: tuple[Refund, ...]) -> None:
+    def __init__(self, seed: tuple[Refund, ...], limit: int = MAX_WORKSPACES,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self._seed = tuple(seed)
-        self._stores: dict[str, Workspace] = {}
+        self._limit = limit
+        self._stores: dict[str, Workspace] = {}  # least recently used first; updated in place (log D98)
+        self._idle = IdleTracker(clock=clock)
+
+    def find(self, workspace_id: str) -> Workspace | None:
+        found = self._stores.get(workspace_id)
+        if found is not None:
+            self._use(workspace_id, found)
+        return found
+
+    def _use(self, workspace_id: str, workspace: Workspace) -> None:
+        """Moves the workspace to the most recent end and records the use."""
+        self._stores.pop(workspace_id, None)
+        self._stores[workspace_id] = workspace
+        self._idle.touch(workspace_id)
+
+    def blank(self) -> Workspace:
+        """A fresh demo company that is not kept."""
+        return Workspace(InMemoryRefundLedger(self._seed), InMemoryTicketStore(), InMemoryOutbox())
 
     def stores_for(self, workspace_id: str) -> Workspace:
-        if workspace_id not in self._stores:
-            fresh = Workspace(InMemoryRefundLedger(self._seed), InMemoryTicketStore(), InMemoryOutbox())
-            self._stores = {**self._stores, workspace_id: fresh}
-        return self._stores[workspace_id]
+        for stale in self._idle.expired():
+            self._stores.pop(stale, None)
+        workspace = self._stores.get(workspace_id)
+        if workspace is None:
+            # Least recently used out, so a flood of new ids cannot use up the server's memory.
+            while self._stores and len(self._stores) >= self._limit:
+                del self._stores[next(iter(self._stores))]
+            workspace = self.blank()
+        self._use(workspace_id, workspace)
+        return workspace
 
 
 class InMemoryTicketStore:

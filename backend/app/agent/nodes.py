@@ -181,6 +181,10 @@ def _route(state: AgentState, deps: Deps) -> AgentState:
     if intent in ACCOUNT_INTENTS | {"provide_identity"} and _names_other_account(state):
         return _reply(_note_tried(state, state.classification.email), templates.LINKED_TO_ANOTHER_ACCOUNT)
     c, message = state.classification, state.user_message
+    # No card to check while identity is pending: a person takes over, with the request still attached (log D108).
+    if (c.no_card and state.pending is not None and state.account is None
+            and intent not in {"security_or_legal", "wants_human"}):
+        return _escalate(state, "no_card_identity", classification=state.pending, pending=None, pending_last4=None)
     # "Do you mean my PIN?" while waiting for the details: explain, never file a ticket for it (log D61).
     if state.open_question in IDENTITY_ASKS and not (c.email or c.last4) and IDENTITY_QUESTION.search(message):
         return _reply(state, templates.IDENTITY_HELP, asked=templates.IDENTITY_HELP)
@@ -770,13 +774,15 @@ async def _reworded(state: AgentState, deps: Deps, fixed: str) -> tuple[str, tup
     """The fixed reply in the model's words if the gate accepts them, else the fixed reply itself."""
     if not deps.settings.reword_fixed_replies or fixed not in REWORDABLE_REPLIES:
         return fixed, ()
-    prompt = pii.mask(templates.reword_prompt(fixed, state.user_message, recent_turns(state)))
+    core = fixed.removesuffix(f" {templates.IDENTITY_OPTIONS}")
+    kept = fixed[len(core):]  # sent word for word after the rewording
+    prompt = pii.mask(templates.reword_prompt(core, state.user_message, recent_turns(state)))
     try:
         reply = await deps.llm.generate(templates.REWORD_SYSTEM, prompt.text)
     except LLMError:  # a busy model costs nothing here: the fixed text is a complete reply
         return fixed, ()
     reworded = pii.restore(reply.value, prompt.values).strip()
-    return (reworded if reword_gate(fixed, reworded).passed else fixed), (reply.usage,)
+    return (f"{reworded}{kept}" if reword_gate(core, reworded).passed else fixed), (reply.usage,)
 
 
 def _abuse(state: AgentState, deps: Deps) -> AgentState:

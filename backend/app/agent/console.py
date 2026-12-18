@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Any, Literal
 
-from app.agent import templates
+from app.agent import pii, templates
 from app.agent.deps import Deps
 from app.agent.state import HISTORY_TURNS, AgentState
 from app.tools.accounts import Account, find_account
@@ -97,9 +97,7 @@ def _session(deps: Deps, session_id: str) -> AgentState:
 
 def list_conversations(deps: Deps) -> list[dict[str, Any]]:
     rows = []
-    for transcript in deps.transcripts.recent(RECENT_CONVERSATIONS * 20):
-        if transcript.workspace_id != deps.workspace_id:
-            continue
+    for transcript in deps.transcripts.recent_for(deps.workspace_id, RECENT_CONVERSATIONS):
         hand_back_if_idle(deps, transcript.session_id)
         state = deps.sessions.get(transcript.session_id)
         last = transcript.entries[-1] if transcript.entries else None
@@ -111,7 +109,7 @@ def list_conversations(deps: Deps) -> list[dict[str, Any]]:
             "customer_waiting": _waiting(state),
             "last_message": last.text[:140] if last else "",
         })
-    return rows[:RECENT_CONVERSATIONS]
+    return rows
 
 
 def conversation(deps: Deps, session_id: str) -> dict[str, Any]:
@@ -249,8 +247,7 @@ def pick_up(deps: Deps, actor: Actor, ticket_id: str) -> dict[str, Any]:
 
 
 def settings(deps: Deps) -> dict[str, Any]:
-    return {"ai_paused": deps.workspaces.stores_for(deps.workspace_id).settings.ai_paused()
-            if deps.workspaces else deps.ai_paused}
+    return {"ai_paused": deps.ai_paused}
 
 
 def set_ai_paused(deps: Deps, paused: bool) -> dict[str, Any]:
@@ -284,6 +281,17 @@ def updates(deps: Deps, session_id: str, after_seq: int) -> dict[str, Any]:
                if e.role in ("human_agent", "system")]
     return {"mode": state.mode if state else "bot", "human_agent": state.human_agent if state else None,
             "entries": entries}
+
+
+def history(deps: Deps, session_id: str) -> dict[str, Any]:
+    """Everything the customer already saw in this chat, so a reloaded widget can show it again. Transcript text
+    only: the triage verdict lives on the ticket and never enters the transcript (log D40). Emails and the card digits
+    the customer typed are hidden, since the session id is the only key (log D96)."""
+    state = deps.sessions.get(session_id)
+    transcript = deps.transcripts.get(session_id)
+    return {"mode": state.mode if state else "bot", "human_agent": state.human_agent if state else None,
+            "entries": [{**e.as_dict(), "text": pii.for_display(e.text, hide_digits=e.role == "customer")}
+                        for e in transcript.entries] if transcript else []}
 
 
 def in_human_mode(deps: Deps, session_id: str) -> bool:

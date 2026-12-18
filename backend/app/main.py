@@ -16,6 +16,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Reques
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.agent import console
 from app.agent.deps import Deps
@@ -27,11 +29,12 @@ from app.agent.orchestrator import run_turn
 from app.agent.alerts import build_alerts
 from app.agent.sessions import InMemorySessionStore
 from app.config import Settings, get_settings
-from app.db import apply_schema, make_pool
+from app.db import make_pool
 from app.events import DoneEvent, ErrorEvent
 from app.help import find_article, load_help
 from app.rag.embeddings import GeminiEmbedder
 from app.rag.retriever import PgVectorRetriever
+from app.expiry import SessionLocks
 from app.ratelimit import SlidingWindowLimiter
 from app.tools.billing import DEMO_ANCHOR, load_billing, shift_dates
 from app.tools.stores import DemoWorkspaces, InMemoryRefundLedger, InMemoryTicketStore
@@ -90,8 +93,15 @@ class VoiceTokenResponse(BaseModel):
 
 MINUTE_S = 60
 HOUR_S = 60 * 60
+DAY_S = 24 * HOUR_S
+ALL_VISITORS = "all"
 UPDATES_PER_MINUTE = 90  # the widget polls every 2 s while a person is involved (30 a minute)
 STATUS_PER_MINUTE = 30  # the status page refreshes once a minute; this leaves room for reloads
+UPDATES_PER_IP_PER_MINUTE = 240  # a few open tabs; a new session id per call must not get round the cap (log D100)
+HANDOFF_PER_MINUTE = 120
+# Letters, spaces and .'- : the name is shown to the customer and may be rendered by a helpdesk (log D103).
+AGENT_NAME_PATTERN = r"^\p{L}[\p{L}\p{M} .'-]*$"
+HISTORY_PER_MINUTE = 30  # read once when the widget opens; this leaves room for reloads and tabs
 STATUS_CACHE_S = 30  # one database read per 30 s however many people have the page open
 FEEDBACK_PER_MINUTE = 10  # a person changing their mind a few times, not a script
 
@@ -109,6 +119,11 @@ def _too_many(wait_s: float, what: str) -> HTTPException:
     seconds = max(1, math.ceil(wait_s))
     return HTTPException(429, {"message": f"Too many {what}. Please wait {seconds} seconds and try again.",
                                "retryable": True}, headers={"Retry-After": str(seconds)})
+
+
+def _daily_limit_reached() -> HTTPException:
+    return HTTPException(429, {"message": "The demo has reached today's limit. Please try again tomorrow.",
+                               "retryable": False})
 
 
 def _voice_issuer(settings: Settings) -> VoiceTokenIssuer | None:
@@ -145,9 +160,8 @@ def build_checker(settings: Settings) -> NimChecker | None:
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Schema first on one plain connection, then the pool (see the Supabase notes in db.py)."""
+    """The schema is not touched here: scripts/ingest.py applies it, so the server needs no admin login (log D99)."""
     settings: Settings = app.state.settings
-    await apply_schema(settings.database_url)
     pool = make_pool(settings.database_url)
     await pool.open()
     records = shift_dates(load_billing(), (date.today() - DEMO_ANCHOR).days)  # see billing.DEMO_ANCHOR
@@ -170,6 +184,21 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         await pool.close()
+
+
+class _NoSniff:
+    """`X-Content-Type-Options: nosniff` on every response (log D102). Plain ASGI, so the chat stream is not buffered."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def with_header(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["X-Content-Type-Options"] = "nosniff"
+            await send(message)
+
+        await self._app(scope, receive, with_header if scope["type"] == "http" else send)
 
 
 def get_deps(request: Request) -> Deps:
@@ -196,10 +225,12 @@ async def _sse(req: ChatRequest, deps: Deps, lock: asyncio.Lock, ip: str) -> Asy
 def create_app(deps: Deps | None = None, settings: Settings | None = None) -> FastAPI:
     """Pass `deps` to skip startup wiring (tests inject fakes; no database or Gemini)."""
     settings = settings or (deps.settings if deps else get_settings())
-    app = FastAPI(title="Customer Support Agent", lifespan=None if deps else _lifespan)
+    docs = {} if settings.api_docs else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    app = FastAPI(title="Customer Support Agent", lifespan=None if deps else _lifespan, **docs)
     app.state.settings = settings
     if deps is not None:
         app.state.deps = deps
+    app.add_middleware(_NoSniff)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[settings.frontend_origin],
@@ -210,12 +241,9 @@ def create_app(deps: Deps | None = None, settings: Settings | None = None) -> Fa
     chat_per_session = SlidingWindowLimiter(settings.rate_limit_per_minute, MINUTE_S)
     chat_per_ip = SlidingWindowLimiter(settings.rate_limit_ip_per_minute, MINUTE_S)
     voice_per_ip = SlidingWindowLimiter(settings.voice_tokens_per_hour, HOUR_S)
-    session_locks: dict[str, asyncio.Lock] = {}
-
-    def lock_for(session_id: str) -> asyncio.Lock:
-        if session_id not in session_locks:
-            session_locks[session_id] = asyncio.Lock()
-        return session_locks[session_id]
+    turns_per_day = SlidingWindowLimiter(settings.global_turns_per_day, DAY_S)
+    voice_per_day = SlidingWindowLimiter(settings.global_voice_tokens_per_day, DAY_S)
+    lock_for = SessionLocks()  # idle locks are dropped, held ones never (log D98)
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -230,6 +258,9 @@ def create_app(deps: Deps | None = None, settings: Settings | None = None) -> Fa
         if wait is not None:
             logger.warning("Chat rate limit hit for session %s", req.session_id)
             raise _too_many(wait, "messages")
+        if turns_per_day.hit(ALL_VISITORS) is not None:
+            logger.warning("Daily chat budget used up")
+            raise _daily_limit_reached()
         chat_per_ip.add(ip)
         chat_per_session.add(req.session_id)
         turn_deps = deps.for_workspace(req.workspace_id or req.session_id)
@@ -244,9 +275,14 @@ def create_app(deps: Deps | None = None, settings: Settings | None = None) -> Fa
                                       "retryable": False})
         if deps.voice is None:
             raise HTTPException(503, {"message": "Voice isn't available on this server.", "retryable": False})
-        wait = voice_per_ip.hit(client_ip(request, settings.client_ip_header))
+        ip = client_ip(request, settings.client_ip_header)
+        wait = voice_per_ip.check(ip)
         if wait is not None:
             raise _too_many(wait, "voice sessions")
+        if voice_per_day.hit(ALL_VISITORS) is not None:
+            logger.warning("Daily voice budget used up")
+            raise _daily_limit_reached()
+        voice_per_ip.add(ip)
         try:
             minted = await deps.voice.mint(req.session_id)
         except VoiceTokenError:
@@ -257,16 +293,28 @@ def create_app(deps: Deps | None = None, settings: Settings | None = None) -> Fa
                                   new_session_expires_at=minted.new_session_expires_at.isoformat())
 
     updates_per_session = SlidingWindowLimiter(UPDATES_PER_MINUTE, MINUTE_S)
+    history_per_ip = SlidingWindowLimiter(HISTORY_PER_MINUTE, MINUTE_S)
+    updates_per_ip = SlidingWindowLimiter(UPDATES_PER_IP_PER_MINUTE, MINUTE_S)
+
+    @app.get("/api/sessions/{session_id}/history")
+    async def session_history(session_id: Annotated[str, Path(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")],
+                              request: Request, deps: Deps = Depends(get_deps)) -> dict[str, Any]:
+        """The chat so far, for a widget that was reloaded. The session id is the key, as for /updates (log L11)."""
+        wait = history_per_ip.hit(client_ip(request, settings.client_ip_header))
+        if wait is not None:
+            raise _too_many(wait, "history requests")
+        return console.history(deps, session_id)
 
     @app.get("/api/sessions/{session_id}/updates")
     async def session_updates(session_id: Annotated[str, Path(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")],
+                              request: Request,
                               after: Annotated[int, Query(ge=0)] = 0,
                               workspace_id: Annotated[str | None, Query(min_length=8, max_length=64,
                                                                         pattern=r"^[A-Za-z0-9_-]+$")] = None,
                               deps: Deps = Depends(get_deps)) -> dict[str, Any]:
         """Human messages and decisions for the customer's widget. Knowing the session id is the only key,
         the same as for /api/chat (log L11)."""
-        wait = updates_per_session.hit(session_id)
+        wait = updates_per_ip.hit(client_ip(request, settings.client_ip_header)) or updates_per_session.hit(session_id)
         if wait is not None:
             raise _too_many(wait, "update checks")
         console.hand_back_if_idle(deps, session_id)
@@ -308,6 +356,7 @@ def create_app(deps: Deps | None = None, settings: Settings | None = None) -> Fa
         return {"saved": True}
 
     status_per_ip = SlidingWindowLimiter(STATUS_PER_MINUTE, MINUTE_S)
+    app.state.handoff_per_ip = SlidingWindowLimiter(HANDOFF_PER_MINUTE, MINUTE_S)
     status_cache: dict[str, tuple[float, StatusReport]] = {}
 
     @app.get("/api/status", response_model=StatusReport)
@@ -347,13 +396,16 @@ class HandoffCall:
 def handoff_call(
     request: Request,
     x_workspace_id: Annotated[str, Header(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")],
-    x_agent_name: Annotated[str, Header(min_length=1, max_length=60, pattern=r"\S")],
+    x_agent_name: Annotated[str, Header(min_length=1, max_length=60, pattern=AGENT_NAME_PATTERN)],
     authorization: Annotated[str, Header()] = "",
 ) -> HandoffCall:
     """Every handoff route. The bearer token is the integration's shared secret (HANDOFF_API_TOKEN); with no
     token configured the API is off. The workspace id scopes the public demo to one visitor (log L11, L46).
     HANDOFF_DEMO_OPEN skips the token so the demo's support-team panel works from the browser."""
     settings = request.app.state.settings
+    wait = request.app.state.handoff_per_ip.hit(client_ip(request, settings.client_ip_header))
+    if wait:
+        raise _too_many(wait, "support team requests")
     if not settings.handoff_demo_open:
         expected = settings.handoff_api_token
         if not expected:
@@ -361,7 +413,8 @@ def handoff_call(
         if not secrets.compare_digest(authorization.encode(), f"Bearer {expected}".encode()):
             raise HTTPException(401, {"message": "Invalid or missing handoff API token."})
     deps: Deps = request.app.state.deps
-    return HandoffCall(deps.for_workspace(x_workspace_id), console.Actor(name=x_agent_name.strip()))
+    # Reads must not create a company; pausing the AI does (console.set_ai_paused).
+    return HandoffCall(deps.for_workspace(x_workspace_id, create=False), console.Actor(name=x_agent_name.strip()))
 
 
 ConsoleSessionId = Annotated[str, Path(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")]

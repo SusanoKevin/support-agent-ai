@@ -1,4 +1,4 @@
-import type { SessionUpdate } from "./conversation";
+import type { HistoryEntry, SessionHistory, SessionUpdate } from "./conversation";
 import type { AgentEvent } from "./events";
 import { getWorkspaceId } from "./session";
 import { SseParser } from "./sse";
@@ -91,6 +91,17 @@ export async function fetchUpdates(sessionId: string, after: number, signal?: Ab
   if (!response.ok) throw await errorFrom(response, `Updates failed (error ${response.status}).`);
   const body = (await response.json()) as Partial<SessionUpdate>;
   return { mode: body.mode ?? "bot", human_agent: body.human_agent ?? null, entries: Array.isArray(body.entries) ? body.entries : [] };
+}
+
+const HISTORY_ROLES: ReadonlySet<string> = new Set(["customer", "assistant", "human_agent", "system"]);
+
+/** The chat so far, so a reloaded widget can show it again (log D96). */
+export async function fetchHistory(sessionId: string, signal?: AbortSignal): Promise<SessionHistory> {
+  const response = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}/history`, { signal });
+  if (!response.ok) throw await errorFrom(response, `History failed (error ${response.status}).`);
+  const body = (await response.json()) as Partial<SessionHistory>;
+  const entries = Array.isArray(body.entries) ? body.entries.filter((e: HistoryEntry) => HISTORY_ROLES.has(e.role)) : [];
+  return { mode: body.mode ?? "bot", human_agent: body.human_agent ?? null, entries };
 }
 
 export interface HelpSection { heading: string; slug: string; text: string; tiers: string[] }

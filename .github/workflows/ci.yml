@@ -24,7 +24,9 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements.txt
       - run: pip install -r requirements.txt
+      - run: python -m ruff check --select S608 .  # fails on SQL built from strings (log D99)
       - run: python -m pytest -q
+      - run: pip install pip-audit==2.10.1 && pip-audit -r requirements.txt  # known vulnerabilities
 
   frontend:
     runs-on: ubuntu-latest
@@ -44,3 +46,4 @@ jobs:
       - run: npx tsc --noEmit
       - run: npm run lint
       - run: npm test
+      - run: npm audit --omit=dev  # what ships; dev tool advisories do not fail the build

@@ -44,7 +44,7 @@ def ticket_priority(reason: str, tier: Tier | None, frustrated: bool = False) ->
 BILLING_REASONS = frozenset({
     "refund_request", "over_tier_limit", "duplicate_charge", "billed_after_cancellation", "outside_refund_window",
     "refund_frequency_limit", "open_dispute", "contract_not_active", "charge_dispute_unresolved", "refund_failed",
-    "refund_not_received",
+    "refund_not_received", "no_card_identity",
 })
 SECURITY_REASONS = frozenset({"identity_not_verified", "risk_review", "security_or_legal"})
 TECHNICAL_REASONS = frozenset({"tool_failure", "outage"})

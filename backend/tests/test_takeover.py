@@ -42,7 +42,7 @@ def test_recent_lists_the_latest_active_sessions_first():
     store = InMemoryTranscriptStore()
     store.append("old", "w", "customer", "a", AT)
     store.append("new", "w", "customer", "b", AT.replace(hour=11))
-    assert [t.session_id for t in store.recent(10)] == ["new", "old"]
+    assert [t.session_id for t in store.recent_for("w", 10)] == ["new", "old"]
 
 
 async def test_every_turn_is_recorded_beyond_the_prompt_history():

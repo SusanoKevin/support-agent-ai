@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from app.agent.templates import VOICE_SYSTEM_PROMPT
 from app.config import Settings
 from app.main import create_app
-from app.voice import VOICE_TOOL_NAME, GeminiVoiceTokenIssuer, VoiceToken, VoiceTokenError, build_token_config
+from app.voice import VOICE_TOOL, VOICE_TOOL_NAME, GeminiVoiceTokenIssuer, VoiceToken, VoiceTokenError, build_token_config
 from tests.test_orchestrator import make_deps
 
 NOW = datetime(2026, 11, 22, 12, 0, tzinfo=UTC)
@@ -143,3 +143,11 @@ async def test_gemini_issuer_wraps_sdk_errors():
 async def test_gemini_issuer_rejects_a_token_without_a_name():
     with pytest.raises(VoiceTokenError, match="no name"):
         await _issuer_with(_FakeAuthTokens(name=None)).mint(SID)
+
+
+def test_voice_never_tells_the_live_model_it_can_refund():
+    """Voice speech skips the answer gates, so nothing locked into the token may suggest the AI moves money (D40)."""
+    locked = (VOICE_TOOL.function_declarations[0].description + VOICE_SYSTEM_PROMPT).lower()
+    assert "issue refund" not in locked and "refunded" not in locked
+    assert "file refund requests" in locked
+    assert "do not add anything about refunds, accounts or tickets" in locked

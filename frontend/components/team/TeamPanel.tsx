@@ -2,6 +2,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { decide, defaultNote, fetchTickets, handBack, pickUp, sendAsTeam, takeOver, triageSummary, type Briefing, type Decision, type TeamTicket } from "@/lib/team";
 
+const REFRESH_MS = 5000; // 12 handoff calls a minute, well under the server's 120
+
 interface Props {
   sessionId: string | null;
   isTakenOver: boolean;
@@ -20,7 +22,12 @@ export function TeamPanel({ sessionId, isTakenOver, hasChat }: Props) {
   const refresh = useCallback(() => {
     fetchTickets().then(setTickets, (e: Error) => setError(e.message));
   }, []);
-  useEffect(refresh, [refresh]);
+  // The panel is mounted only while it is visible, so a new ticket shows without pressing Refresh (log D107).
+  useEffect(() => {
+    refresh();
+    const timer = setInterval(refresh, REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [refresh]);
 
   async function act(action: () => Promise<unknown>, onDone?: () => void) {
     setIsBusy(true);

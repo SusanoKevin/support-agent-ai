@@ -19,7 +19,7 @@ async def main() -> int:
 
     # Database first: fail fast before spending embedding quota.
     try:
-        await apply_schema(settings.database_url)
+        await apply_schema(settings.schema_database_url)
     except psycopg.OperationalError as exc:
         logger.error("Database connection failed: %s", str(exc).splitlines()[-1])
         return 1
@@ -29,7 +29,7 @@ async def main() -> int:
     logger.info("Embedding %d chunks with %s", len(chunks), settings.gemini_embed_model)
     rows = await build_rows(chunks, embedder)
 
-    async with make_pool(settings.database_url) as pool:
+    async with make_pool(settings.schema_database_url) as pool:
         removed = await write_rows(pool, rows)
     logger.info("Upserted %d chunks, removed %d stale", len(rows), removed)
     return 0

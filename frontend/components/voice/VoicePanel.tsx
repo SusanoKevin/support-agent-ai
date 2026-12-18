@@ -61,6 +61,9 @@ export function VoicePanel({ call, canStart }: VoicePanelProps) {
           </p>
         )}
         {state.notice && <p className="mt-1 text-xs text-warn">{state.notice}</p>}
+        {!isActive && (
+          <p className="mt-1 text-xs text-muted">For account questions you&apos;ll be asked to type your email and card digits in the chat.</p>
+        )}
         <p className="mt-1 text-[11px] leading-snug text-muted">
           Voice uses the same support agent as the chat, so account and refund steps show in the chat and the trace.
           {state.usage.reports > 0 && ` Tokens this call: ${tokens.toLocaleString()}.`}

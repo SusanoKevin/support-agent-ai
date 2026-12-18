@@ -38,7 +38,9 @@ class Settings(BaseSettings):
     gemini_embed_model: str = "gemini-embedding-001"
     embed_dim: int = Field(default=768, ge=64, le=3072)  # must match vector(768) in db/schema.sql
 
-    database_url: str = ""
+    database_url: str = ""  # the restricted support_app login (log D99)
+    # Owner login for scripts/ingest.py only; never set it on the server. Empty = ingest uses database_url.
+    database_admin_url: str = ""
 
     # Calibrated 2026-11-18 on gemini-embedding-001 @768: in-scope 0.66-0.77, out-of-scope 0.51-0.59.
     rag_min_similarity: float = Field(default=0.62, ge=0.0, le=1.0)
@@ -49,10 +51,14 @@ class Settings(BaseSettings):
     rate_limit_per_minute: int = Field(default=20, ge=1)      # chat turns per session
     rate_limit_ip_per_minute: int = Field(default=60, ge=1)   # chat turns per client IP, any session
     voice_tokens_per_hour: int = Field(default=10, ge=1)      # Live sessions per client IP
+    # Caps for all visitors together, so a crowd cannot use up the free model quota (log D95).
+    global_turns_per_day: int = Field(default=500, ge=1)
+    global_voice_tokens_per_day: int = Field(default=100, ge=1)
     # Header that carries the real client IP. Empty = the socket address. Only set it behind a proxy
     # that overwrites the header (Render: "true-client-ip", set by Cloudflare); clients can forge it otherwise.
     client_ip_header: str = ""
     frontend_origin: str = "http://localhost:3000"
+    api_docs: bool = True  # /docs, /redoc and /openapi.json; kept on for the portfolio, off in production (log D104)
     # Shared secret for /api/agent/*, the handoff API a helpdesk, CRM or ITSM tool calls. Empty = API off.
     handoff_api_token: str = ""
     # Public demo only: the browser's support-team panel calls /api/agent/* without the token. Each call is still
@@ -62,6 +68,10 @@ class Settings(BaseSettings):
     handoff_webhook_url: str = ""
     # Signs each alert (HMAC-SHA256, X-Signature header). Required: without it the webhook stays off (log D78).
     handoff_webhook_secret: str = ""
+
+    @property
+    def schema_database_url(self) -> str:
+        return self.database_admin_url or self.database_url
 
 
 @lru_cache

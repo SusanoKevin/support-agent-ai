@@ -56,11 +56,12 @@ class Deps:
     # Pushes "customer waiting" alerts to the support team's webhook when one is set (log D77).
     alerts: AlertSink = field(default_factory=InMemoryAlerts)
 
-    def for_workspace(self, workspace_id: str) -> "Deps":
+    def for_workspace(self, workspace_id: str, create: bool = True) -> "Deps":
         """The stores this visitor sees. The email lockout, known devices and transcripts stay shared on purpose
         (log P16, D38, D42)."""
         if self.workspaces is None:
             return replace(self, workspace_id=workspace_id)
-        ws = self.workspaces.stores_for(workspace_id)
+        ws = (self.workspaces.stores_for(workspace_id) if create
+              else self.workspaces.find(workspace_id) or self.workspaces.blank())
         return replace(self, ledger=ws.ledger, tickets=ws.tickets, outbox=ws.outbox,
                        workspace_id=workspace_id, ai_paused=ws.settings.ai_paused())
